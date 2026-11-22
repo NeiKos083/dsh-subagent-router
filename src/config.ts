@@ -36,6 +36,13 @@ const autoTierPolicyMode = z.union([z.const('anchor'), z.const('cheapest'), z.co
 const optionalMode = autoTierPolicyMode.required(false).default(undefined as never).volatile()
 const optionalPicks = z.array(z.string()).required(false).default(undefined as never).volatile()
 
+const optionalString = z.string().default(undefined as never)
+const optionalAssignments = z.array(z.object({
+  provider: optionalString,
+  model: z.string().pattern(/\S/).required(),
+  effort: optionalString,
+})).default(undefined as never).volatile()
+
 /**
  * Schemastery schema: documents the shape for the Loader and settings UI.
  *
@@ -67,6 +74,15 @@ export const Config = z.object({
     light: optionalPicks,
     standard: optionalPicks,
     complex: optionalPicks,
+  }).required(false),
+  /** Ordered assignment candidates; each list can be edited independently. */
+  taskAssignments: z.object({
+    retrieval: optionalAssignments,
+    rewrite: optionalAssignments,
+    coding: optionalAssignments,
+    debugging: optionalAssignments,
+    architecture: optionalAssignments,
+    math: optionalAssignments,
   }).required(false),
   /** Classifier timeout for `subagent_recommend`'s one-shot LLM call, in milliseconds (default 8000; range 1000–60000). Past it the tool degrades to the naming heuristic. */
   recommendTimeoutMs: z.number().min(1000).max(60000).default(8000).volatile(),

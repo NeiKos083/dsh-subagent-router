@@ -3,7 +3,7 @@
 [English](README.en.md) | 简体中文
 
 [![npm version](https://img.shields.io/npm/v/dsh-subagent-router)](https://www.npmjs.com/package/dsh-subagent-router)
-[![GitHub stars](https://img.shields.io/github/stars/NinjaSln-labs/dsh-subagent-router?style=social)](https://github.com/NinjaSln-labs/dsh-subagent-router)
+[![GitHub stars](https://img.shields.io/github/stars/NeiKos083/dsh-subagent-router?style=social)](https://github.com/NeiKos083/dsh-subagent-router)
 
 > 中文为本仓库权威文档；[English](README.en.md) 翻译可能滞后。
 
@@ -40,6 +40,19 @@
 7. **失败详情透传**：子代理失败不再只是「subagent run failed」——能观测到的失败（`start` 拒绝、基础设施故障）会被分类（quota / rate-limit / auth / context / server / timeout / transport）并**脱敏**后拼进工具结果（含 HTTP 状态码与 retry-after），调用方直接看到「provider rate-limited (http 429)」而不是误判成执行失败。
 
 策略刻意保守：默认沿用调用方自己的模型，只有任务明显超出弱父模型能力时才升级，从不隐藏自己的决策理由，并且一旦路由被证实不健康就果断换路而不是盲目重试。
+
+### 按任务固定指派
+
+在插件设置中为检索/摘要、简单改写、代码实现、调试、架构分析或数学推理配置有序候选。每项填写模型 ID，可选提供方和思考强度。例如，要让调试任务优先使用指定模型，可以这样配置（将示例 ID 替换为目录里的实际值）：
+
+```yaml
+taskAssignments:
+  debugging:
+    - { provider: my-provider, model: my-model, effort: high }
+    - { provider: my-provider, model: fallback-model }
+```
+
+`subagent_recommend` 与 `model: "auto"` 共用指派顺序。命中时直接选取当前会话有权使用的健康候选，跳过 LLM 分类。指定的强度必须由提供方声明；若模型自行调节，留空即可。没有为该任务配置名单时，路由器可按模型的能力标签选出适合的候选；目录中的 `inferred` 表示启发式推断，而非实测成绩。手工名单全部不可用、任务不明确或没有可靠匹配时，回到原有推荐或自动选择流程。
 
 ## 安装
 

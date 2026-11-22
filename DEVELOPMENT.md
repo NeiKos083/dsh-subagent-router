@@ -36,6 +36,10 @@ Backlog ──Sprint 计划──▶ 设计决策 ──▶ 实现 ──▶ DoD
   - 数据流与生命周期：状态放哪、谁写谁读、停止/更新时清理什么
   - 边界条件：空输入 / 并发 / 超时 / 取消 / 重启恢复
 
+## 任务路由验收
+
+变更 `taskAssignments` 时，使用同一会话授权和任务分别调用 `subagent_recommend` 和 `subagent_model(model: "auto")`。对比首选 provider、model 和 effort，并在测试中记录分类器调用次数。覆盖首选未授权、不健康、强度未广告和模型动态调节四种情况。目录查询只使用现有能力记录。
+
 ## 3. 实现
 
 编码规范（动态 Cordis 插件）：

@@ -49,6 +49,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 // import so the module's `declare module` is still seen by the type system.
 import '@deepseek-ai/dsh-settings'
 import { registerModelPickerTools } from './tools.ts'
+import { TASK_TYPES, type TaskAssignments } from './assignments.ts'
 import { registerCatalogRpc } from './catalog.ts'
 import { Config, fixedConfig, live } from './config.ts'
 export { Config } from './config.ts'
@@ -80,6 +81,8 @@ export interface ModelPickerConfig {
   autoTierPolicy?: AutoTierPolicy
   /** Per-tier explicit candidate list, in priority order; when present, fully overrides the tier policy for that tier. */
   autoTierPicks?: Partial<Record<'trivial' | 'light' | 'standard' | 'complex', string[]>>
+  /** Ordered model candidates for each task type. */
+  taskAssignments?: TaskAssignments
   /** Classifier timeout for `subagent_recommend`'s one-shot LLM call, in milliseconds (default 8000). Past it the tool degrades to the naming heuristic. */
   recommendTimeoutMs?: number
 }
@@ -92,8 +95,9 @@ export const defaultConfig = {
   autoReroute: true,
   autoEscalationTiers: 1,
   autoProviderOrder: [] as string[],
+  taskAssignments: {} as TaskAssignments,
   recommendTimeoutMs: 8000,
-} as const satisfies Required<Pick<ModelPickerConfig, 'autoEscalate' | 'autoReroute' | 'autoEscalationTiers' | 'autoProviderOrder' | 'recommendTimeoutMs'>>
+} as const satisfies Required<Pick<ModelPickerConfig, 'autoEscalate' | 'autoReroute' | 'autoEscalationTiers' | 'autoProviderOrder' | 'taskAssignments' | 'recommendTimeoutMs'>>
 
 /** The fully resolved config after defaults: per-tier picks and policy stay optional. */
 export type ResolvedModelPickerConfig =
@@ -115,6 +119,11 @@ function unwrapTiers<T>(raw: Partial<Record<TierKey, T>> | undefined): Partial<R
 }
 
 export function resolveConfig(config: ModelPickerConfig): ResolvedModelPickerConfig {
+  const taskAssignments: TaskAssignments = {}
+  for (const type of TASK_TYPES) {
+    const candidates = live(config.taskAssignments?.[type])
+    if (candidates !== undefined) taskAssignments[type] = candidates
+  }
   return {
     autoEscalate: live(config.autoEscalate) ?? defaultConfig.autoEscalate,
     autoReroute: live(config.autoReroute) ?? defaultConfig.autoReroute,
@@ -122,6 +131,7 @@ export function resolveConfig(config: ModelPickerConfig): ResolvedModelPickerCon
     autoProviderOrder: live(config.autoProviderOrder) ?? defaultConfig.autoProviderOrder,
     autoTierPolicy: unwrapTiers(config.autoTierPolicy),
     autoTierPicks: unwrapTiers(config.autoTierPicks),
+    taskAssignments,
     recommendTimeoutMs: live(config.recommendTimeoutMs) ?? defaultConfig.recommendTimeoutMs,
   }
 }

@@ -15,6 +15,7 @@
  * re-writing the composition base with schema defaults).
  */
 import * as React from 'react'
+import { TASK_TYPES, type AssignmentCandidate, type TaskAssignments, type TaskType } from './assignments.ts'
 import { SettingsForm, SettingsValueField, Checkbox, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -67,6 +68,7 @@ type Section = {
   autoProviderOrder?: string[]
   autoTierPolicy?: Partial<Record<'trivial' | 'light' | 'standard' | 'complex', 'anchor' | 'cheapest' | 'strongest'>>
   autoTierPicks?: Partial<Record<'trivial' | 'light' | 'standard' | 'complex', string[]>>
+  taskAssignments?: TaskAssignments
   recommendTimeoutMs?: number
 }
 
@@ -113,6 +115,9 @@ const FIELD_LABELS = { overridden: '已修改', reset: '恢复默认' } as const
  */
 const CSS = `
 .sr-dd{display:flex;flex-direction:column;gap:6px;padding:12px 0}
+.sr-assignment{display:flex;align-items:flex-end;flex-wrap:wrap;gap:8px;font-size:12px}
+.sr-assignment label{display:flex;flex-direction:column;gap:4px;flex:1 1 110px;min-width:0}
+.sr-assignment input.sr-input{box-sizing:border-box;min-width:0;cursor:text}
 .sr-switch{display:flex;align-items:center;padding:12px 0}
 .sr-dd-head{display:flex;align-items:center;gap:8px}
 .sr-dd-label{font-size:13px;font-weight:500;line-height:1.5;color:var(--dsw-alias-label-primary,#f9fafb)}
@@ -375,6 +380,45 @@ function MultiselectRow(props: {
   )
 }
 
+const TASK_LABELS = {
+  retrieval: '检索', rewrite: '改写', coding: '编码', debugging: '调试', architecture: '架构', math: '数学',
+} satisfies Record<TaskType, string>
+
+function AssignmentRows({ type, value, catalog, disabled, overridden, onChange, onReset }: {
+  type: TaskType; value: AssignmentCandidate[]; catalog: Catalog; disabled: boolean; overridden: boolean
+  onChange: (rows: AssignmentCandidate[]) => void; onReset: () => void
+}): React.ReactElement {
+  const prefix = React.useId()
+  const move = (i: number, delta: number): void => {
+    const next = [...value]
+    ;[next[i], next[i + delta]] = [next[i + delta]!, next[i]!]
+    onChange(next)
+  }
+  return <fieldset className="sr-dd" disabled={disabled}>
+    <legend className="sr-dd-label">{TASK_LABELS[type]} · {type}</legend>
+    <datalist id={prefix + '-providers'}>{catalog.groups.map(g => <option key={g.id} value={g.id} />)}</datalist>
+    {value.map((row, i) => {
+      const models = new Set(catalog.groups.filter(g => !row.provider || g.id === row.provider).flatMap(g => g.models.map(m => m.id)))
+      return <div className="sr-assignment" key={i}>
+        <span>#{i + 1}</span>
+        {(['provider', 'model', 'effort'] as const).map(key => <label key={key}>
+          {key}{key !== 'model' && '（可选）'}
+          <input className="sr-input" value={row[key] ?? ''} aria-invalid={key === 'model' && !row.model.trim()}
+            list={key === 'provider' ? prefix + '-providers' : key === 'model' ? prefix + '-models-' + i : undefined}
+            onChange={e => onChange(value.map((v, j) => j === i ? { ...v, [key]: e.target.value } : v))} />
+        </label>)}
+        <datalist id={prefix + '-models-' + i}>{[...models].map(id => <option key={id} value={id} />)}</datalist>
+        <button type="button" disabled={i === 0} onClick={() => move(i, -1)}>上移</button>
+        <button type="button" disabled={i === value.length - 1} onClick={() => move(i, 1)}>下移</button>
+        <button type="button" onClick={() => onChange(value.filter((_, j) => j !== i))}>移除</button>
+      </div>
+    })}
+    <div><button type="button" onClick={() => onChange([...value, { model: '' }])}>添加候选</button>
+      {overridden && <button type="button" onClick={onReset}>{FIELD_LABELS.reset}</button>}
+    </div>
+  </fieldset>
+}
+
 /** The settings Plugins-section card for dsh-subagent-router. */
 function SettingsCard(props: { form: ConfigForm<Section>; view: 'summary' | 'page' }): React.ReactElement {
   const { form, view } = props
@@ -393,6 +437,8 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
   const [boolEdits, setBoolEdits] = React.useState<Record<string, boolean>>({})
   const [selectEdits, setSelectEdits] = React.useState<Record<string, string>>({})
   const [listEdits, setListEdits] = React.useState<Record<string, string[]>>({})
+  // A null draft means remove the user override; [] explicitly disables an inherited list.
+  const [assignmentEdits, setAssignmentEdits] = React.useState<Partial<Record<TaskType, AssignmentCandidate[] | null>>>({})
   const [clears, setClears] = React.useState<readonly string[]>([])
   const [saving, setSaving] = React.useState(false)
   const [failed, setFailed] = React.useState(false)
@@ -436,8 +482,9 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
   }
 
   const dirty = Object.keys(textEdits).length > 0 || Object.keys(boolEdits).length > 0
-    || Object.keys(selectEdits).length > 0 || Object.keys(listEdits).length > 0 || clears.length > 0
-  const invalid = FIELDS.some(f => f.control === 'text' && textError(f) !== undefined)
+    || Object.keys(assignmentEdits).length > 0 || Object.keys(selectEdits).length > 0 || Object.keys(listEdits).length > 0 || clears.length > 0
+  const invalid = Object.values(assignmentEdits).some(rows => rows?.some(row => !row.model.trim()))
+    || FIELDS.some(f => f.control === 'text' && textError(f) !== undefined)
 
   const markEdited = (id: string): void => {
     setFailed(false)
@@ -456,7 +503,7 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
     setClears(prev => (prev.includes(id) ? prev : [...prev, id]))
   }
   const clearDrafts = (): void => {
-    setTextEdits({}); setBoolEdits({}); setSelectEdits({}); setListEdits({}); setClears([]); setFailed(false)
+    setTextEdits({}); setBoolEdits({}); setSelectEdits({}); setListEdits({}); setAssignmentEdits({}); setClears([]); setFailed(false)
   }
   const discard = (): void => { if (!saving) clearDrafts() }
 
@@ -489,7 +536,7 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
 
   const save = (): void => {
     if (saving) return
-    if (FIELDS.some(f => f.control === 'text' && textError(f) !== undefined)) return // invalid blocks the save
+    if (invalid) return
     const next = computeNext()
     // The host only accepts writes to VOLATILE LEAF paths (see SettingsForms /
     // isVolatilePath): writing the whole `autoTierPolicy` / `autoTierPicks`
@@ -516,6 +563,20 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
     pushTop('autoEscalate'); pushTop('autoReroute'); pushTop('autoEscalationTiers')
     pushTop('autoProviderOrder'); pushTop('recommendTimeoutMs')
     pushTier('autoTierPolicy'); pushTier('autoTierPicks')
+    for (const type of TASK_TYPES) {
+      const draft = assignmentEdits[type]
+      if (draft === undefined) continue
+      const path = ['taskAssignments', type]
+      if (draft === null) {
+        if (hasPath(snapshot.user, path)) ops.push({ op: 'unset', path })
+      } else {
+        const value = draft.map(row => ({
+          ...(row.provider?.trim() ? { provider: row.provider.trim() } : {}), model: row.model.trim(),
+          ...(row.effort?.trim() ? { effort: row.effort.trim() } : {}),
+        }))
+        if (JSON.stringify(value) !== JSON.stringify(committed.taskAssignments?.[type] ?? [])) ops.push({ op: 'set', path, value })
+      }
+    }
     if (ops.length === 0) { clearDrafts(); return }
     void (async () => {
       setSaving(true)
@@ -589,6 +650,15 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
         React.createElement('h3', { className: 'sr-group-title' }, group.title),
         ...FIELDS.filter(f => f.group === group.id).map(renderField),
       )),
+      <section className="sr-group">
+        <h3 className="sr-group-title">按任务类型指派</h3>
+        <p className="sr-dd-hint">从上到下按优先级选择候选。model 必填，可从目录选择或手动输入；只有调用时已获授权、路由健康且在目录中可见的模型才会被选中。候选列表为空时，先按能力推断，无法匹配才回退到原有选型策略。</p>
+        {TASK_TYPES.map(type => <AssignmentRows key={type} type={type} catalog={catalog} disabled={disabled || saving}
+          overridden={hasPath(snapshot.user, ['taskAssignments', type]) || assignmentEdits[type] !== undefined}
+          value={assignmentEdits[type] === null ? [] : assignmentEdits[type] ?? committed.taskAssignments?.[type] ?? []}
+          onChange={rows => { setFailed(false); setAssignmentEdits(prev => ({ ...prev, [type]: rows })) }}
+          onReset={() => { setFailed(false); setAssignmentEdits(prev => ({ ...prev, [type]: null })) }} />)}
+      </section>,
     ),
   })
 }

@@ -15,7 +15,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivation, SubagentResult, SubagentRun } from '@deepseek-ai/dsh-subagent'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -28,8 +28,13 @@ import { classifyFailure, failureLabel, sanitizeFailureDetail, extractFailureEvi
 import type { FailureClass } from './failure.ts'
 import { RouteHealthStore } from './health.ts'
 import { modelMeta } from './meta.ts'
-import { recommend, LruCache, RECOMMEND_CACHE_CAPACITY, ScopeStore } from './recommend.ts'
+import { recommend, LruCache, RECOMMEND_CACHE_CAPACITY, ScopeStore, DEFAULT_RECOMMEND_COUNT, MAX_RECOMMEND_COUNT } from './recommend.ts'
+import { detectTaskType, taskTier, type TaskType, type AssignmentCandidate } from './assignments.ts'
+import { taskTags, rankInferredRoutes } from './task-tags.ts'
+import { tierOf } from './selection.ts'
 import type { RecommendationCore } from './recommend.ts'
+import { CapabilityStore, catalogFingerprint } from './store.ts'
+import { resolveCapability, effortForTier, effortTag } from './capability.ts'
 
 /** Render text blocks from the canonical JSON block array without trusting arbitrary values. */
 function outputValueText(values: JsonValue[]): string {
@@ -108,6 +113,8 @@ type AutoDecision = {
   readonly model: string
   readonly tier: AutoTier
   readonly reason: string
+  readonly taskType?: TaskType
+  readonly effort?: string
   /** Set when the foreground run failed and the retry escalated tiers. */
   readonly escalatedFrom?: string
   /** Set when the choice stayed on the calling agent's own model. */
@@ -121,6 +128,7 @@ type AutoDecision = {
 /** A resolved auto selection plus its escalation ladder (one step per tier). */
 type AutoSelection = {
   readonly decision: AutoDecision
+  readonly selectTask: TaskSelector
   /** Ordered stronger models to try after a failed foreground run, one per tier. */
   readonly escalationPath: Array<{ readonly id: string; readonly tier: AutoTier; readonly reason: string }>
 }
@@ -390,6 +398,67 @@ async function pickFromOrderedAcrossProviders(
   return undefined
 }
 
+type TaskPick = AutoDecision & { taskType: TaskType; source: 'assignment' | 'inferred' }
+type TaskSelector = (limit: number, excludeProvider?: string) => Promise<TaskPick[]>
+
+/** Read the full live catalog lazily, outside the recommendation shortlist. A candidate
+ * with an explicit effort is a single requirement, not an invitation to downgrade. */
+function taskSelector(
+  ctx: Context, config: ResolvedModelPickerConfig, scope: RouteScope, health: RouteHealthStore,
+  store: CapabilityStore, signal: AbortSignal, text: string, provider: string | undefined, legacyTier: AutoTier,
+): TaskSelector {
+  const taskType = detectTaskType(text)
+  return async (limit, excludeProvider) => {
+    const llm = ctx.get('llm')
+    if (!taskType || !llm) return []
+    const configured = config.taskAssignments?.[taskType]
+    if (!configured?.length && (config.autoTierPicks?.[legacyTier]?.length || config.autoTierPolicy?.[legacyTier])) return []
+    const live = llm.listProviders().map(route => String(route.id))
+    const providers = [...new Set([...(config.autoProviderOrder ?? []), ...live])].filter(id =>
+      live.includes(id) && id !== excludeProvider && (provider === undefined || id === provider)
+      && health.isHealthy(id) && isProviderAllowed(scope, id))
+    const catalogs = new Map<string, Set<string>>()
+    const catalog = async (id: string): Promise<Set<string>> => {
+      const cached = catalogs.get(id)
+      if (cached) return cached
+      let ids: string[] = []
+      try { ids = filterAllowedModels(scope, id, await llm.listModels(id)).map(m => m.id) }
+      catch { signal.throwIfAborted() }
+      const set = new Set(ids)
+      catalogs.set(id, set)
+      return set
+    }
+    let candidates: readonly AssignmentCandidate[]
+    const source = configured?.length ? 'assignment' : 'inferred'
+    if (configured?.length) candidates = configured
+    else {
+      const all: ModelRoute[] = []
+      for (const id of providers) for (const model of await catalog(id)) all.push({ provider: id, model })
+      candidates = rankInferredRoutes(taskType, all)
+    }
+    const picks: TaskPick[] = []
+    for (const candidate of candidates) {
+      for (const id of providers) {
+        signal.throwIfAborted()
+        if ((candidate.provider !== undefined && candidate.provider !== id)
+          || !isRouteAllowed(scope, { provider: id, model: candidate.model })
+          || picks.some(p => p.provider === id && p.model === candidate.model)
+          || !(await catalog(id)).has(candidate.model)) continue
+        const record = await resolveCapability(llm, store, id, candidate.model, Date.now, signal)
+        signal.throwIfAborted()
+        if (candidate.effort !== undefined && !record?.efforts.includes(candidate.effort)) continue
+        const tier = taskTier(taskType)
+        const effort = candidate.effort ?? effortForTier(record, tier)
+        picks.push({ provider: id, model: candidate.model, taskType, tier, source,
+          reason: `${source} route for ${taskType}: ${id}/${candidate.model}`, ...(effort === undefined ? {} : { effort }) })
+        if (picks.length === limit) return picks
+        break // one route per ordered assignment
+      }
+    }
+    return picks
+  }
+}
+
 /** One-tier escalation ladder; the top tier has no next tier. */
 const NEXT_TIER: Record<AutoTier, AutoTier | undefined> = {
   trivial: 'light',
@@ -404,7 +473,7 @@ function autoRender(auto: AutoDecision | undefined): string {
   const anchor = auto.anchored === true ? ' anchored' : ''
   const escalation = auto.escalatedFrom === undefined ? '' : ` (escalated from ${auto.escalatedFrom})`
   const reroute = auto.reroutedFrom === undefined ? '' : ` (rerouted from ${auto.reroutedFrom}: ${auto.rerouteReason ?? 'unhealthy route'})`
-  return `\n[auto] provider=${auto.provider} model=${auto.model} tier=${auto.tier}${anchor}${escalation}${reroute}\nreason: ${auto.reason}`
+  return `\n[auto] provider=${auto.provider} model=${auto.model} tier=${auto.tier}${auto.taskType ? ` taskType=${auto.taskType}` : ''}${auto.effort ? ` effort=${auto.effort}` : ''}${anchor}${escalation}${reroute}\nreason: ${auto.reason}`
 }
 
 /** Output-schema fragment for the auditable auto decision. */
@@ -416,6 +485,8 @@ const AUTO_SCHEMA = {
     model: { type: 'string', required: true },
     tier: { type: 'string', required: true },
     reason: { type: 'string', required: true },
+    taskType: { type: 'string' },
+    effort: { type: 'string' },
     escalatedFrom: { type: 'string' },
     anchored: { type: 'boolean' },
     reroutedFrom: { type: 'string' },
@@ -454,6 +525,8 @@ async function resolveAutoSelection(
   health: RouteHealthStore,
   config: ResolvedModelPickerConfig,
   scope: RouteScope,
+  store: CapabilityStore,
+  signal: AbortSignal,
 ): Promise<AutoSelection> {
   const llm = ctx.get('llm')
   if (llm === undefined) {
@@ -479,6 +552,16 @@ async function resolveAutoSelection(
     )
   }
   const tier = classifyTier(args.description, args.prompt)
+  if (explicitProvider !== undefined && !isProviderAllowed(scope, explicitProvider)) {
+    throw new Error(`${toolName}: provider "${explicitProvider}" is not authorized for this Session — allowed: ${allowedSummary(scope)}`)
+  }
+  const selectTask = taskSelector(ctx, config, scope, health, store, signal,
+    `${args.description}\n${args.prompt}`, explicitProvider, tier)
+  const [taskPick] = await selectTask(1)
+  if (taskPick) {
+    const { source: _source, ...decision } = taskPick
+    return { decision, selectTask, escalationPath: [] }
+  }
   // The anchor is the parent's own model, valid only on the parent's own
   // provider — an explicit `provider` argument switches groups, so the
   // parent's model no longer belongs there.
@@ -751,7 +834,7 @@ async function resolveAutoSelection(
     }
   }
   const escalationPath = ladder
-  return { decision, escalationPath }
+  return { decision, escalationPath, selectTask }
 }
 
 /** Collect and release one foreground run without letting disposal replace an independent result failure. */
@@ -855,16 +938,17 @@ async function rerouteToHealthy(
   // Only an authorized provider can host the retry: the Session policy
   // authorizes (provider, model) pairs, so a health-only candidate may still
   // be unusable for this delegation.
-  const candidate = routes.find(route => route.id !== failedProvider
+  const [assigned] = await autoSelection.selectTask(1, failedProvider)
+  const candidate = assigned ? { id: assigned.provider } : routes.find(route => route.id !== failedProvider
     && health.isHealthy(route.id)
     && isProviderAllowed(scope, route.id))
   if (candidate === undefined) {
     // No healthy authorized alternative — the caller reports the original failure.
     return undefined
   }
-  let models: Array<{ id: string; name: string }>
+  let models: Array<{ id: string; name: string }> = []
   try {
-    models = filterAllowedModels(scope, candidate.id, await llm.listModels(candidate.id))
+    if (!assigned) models = filterAllowedModels(scope, candidate.id, await llm.listModels(candidate.id))
   } catch (cause) {
     throw new Error(
       `subagent reroute could not list models for provider "${candidate.id}": ${sanitizeFailureDetail(cause)}`,
@@ -873,10 +957,10 @@ async function rerouteToHealthy(
   }
   // Honor the user's routing config on the rerouted provider: explicit
   // per-tier picks first, then the per-tier policy mode, else the tier pick.
-  const tier = autoSelection.decision.tier
-  let pick: { id: string; score: number } | undefined
+  const tier = assigned?.tier ?? autoSelection.decision.tier
+  let pick = assigned ? { id: assigned.model, score: modelScore(assigned.model) } : undefined
   const tierPicks = config.autoTierPicks?.[tier]
-  if (tierPicks !== undefined && tierPicks.length > 0) {
+  if (!pick && tierPicks !== undefined && tierPicks.length > 0) {
     pick = pickFromOrdered(models, tierPicks)
   }
   if (pick === undefined) {
@@ -894,7 +978,8 @@ async function rerouteToHealthy(
   await preflightRoute(ctx, { provider: candidate.id, model: pick.id }, signal, 'subagent reroute')
   let retry: ForegroundChild
   try {
-    retry = await start({ provider: candidate.id, model: pick.id })
+    retry = await start({ provider: candidate.id, model: pick.id,
+      ...(assigned ? { reasoningEffort: assigned.effort === undefined ? undefined : ReasoningEffortId(assigned.effort) } : {}) })
   } catch (cause) {
     if (signal.aborted) throw cause
     throw new Error(
@@ -908,12 +993,14 @@ async function rerouteToHealthy(
     return {
       ...settled,
       auto: {
-        ...autoSelection.decision,
+        ...(!autoSelection.decision.taskType && !assigned ? autoSelection.decision : {}),
+        tier,
+        ...(assigned ? { taskType: assigned.taskType, ...(assigned.effort ? { effort: assigned.effort } : {}) } : {}),
         provider: candidate.id,
         model: pick.id,
         reroutedFrom: failedProvider,
         rerouteReason,
-        reason: `${autoSelection.decision.reason} → ${rerouteReason}`,
+        reason: `${autoSelection.decision.reason} → ${rerouteReason}${assigned ? `; ${assigned.reason}` : ''}`,
       },
     }
   } catch (cause) {
@@ -1085,11 +1172,28 @@ export function registerModelPickerTools(
   const health = new RouteHealthStore()
   const recommendCache = new LruCache<string, RecommendationCore>(RECOMMEND_CACHE_CAPACITY)
   const scopeStore = new ScopeStore()
+  // Persistent per-model capability cache (Phase B): resolved lazily on the
+  // auto path, reused across sessions until the catalog changes (handled by
+  // the `llm/adapters-updated` clear below) or the 7-day TTL expires. The
+  // per-call fingerprint reconcile is deliberately NOT run here: computing it
+  // would require listing every provider's full catalog on every call, which
+  // defeats the token-saving goal — topology changes are already covered by
+  // the adapters-updated clear, and record staleness by the TTL.
+  const capabilityStore = new CapabilityStore()
   const disposers: Array<() => void> = []
 
   // The selection scope is derived from the live catalog; invalidate it whenever
   // the provider topology changes so the next recommendation recomputes it.
-  disposers.push(ctx.on('llm/adapters-updated', () => scopeStore.invalidate()))
+  disposers.push(ctx.on('llm/adapters-updated', () => {
+    scopeStore.invalidate()
+    // The catalog topology changed: every persisted capability record may now
+    // be stale (a model id can be reused for a different adapter), so drop them
+    // all and persist the cleared state.
+    capabilityStore.clear()
+    capabilityStore.flush()
+  }))
+  // Persist any lazily-resolved capability records when the fiber is torn down.
+  disposers.push(() => capabilityStore.flush())
 
   // Record the parent agent's own model-request failures into the health store
   // so the auto policy sees a dead anchor even when the parent's route goes
@@ -1147,7 +1251,7 @@ export function registerModelPickerTools(
       },
       model: {
         type: 'string',
-        description: 'Model id the child runs on (e.g. deepseek-v4-flash), or `"auto"` to let the built-in auto policy choose (requires the llm service): it defaults to this agent\'s own model, upgrading to a stronger catalog model only for heavy tasks on a weak parent model, and records its reason on the result. Defaults to this agent\'s model. Must be a model the chosen provider accepts; query ' + fixedConfig.modelsToolName + ' for the provider\'s catalog.',
+        description: 'Model id the child runs on (e.g. deepseek-v4-flash), or `"auto"` to let the built-in auto policy choose (requires the llm service): it checks task assignments and inferred specialist routes; otherwise it defaults to this agent\'s own model, upgrading to a stronger catalog model only for heavy tasks on a weak parent model, and records its reason on the result. Defaults to this agent\'s model. Must be a model the chosen provider accepts; query ' + fixedConfig.modelsToolName + ' for the provider\'s catalog.',
       },
       max_tokens: {
         type: 'integer',
@@ -1240,6 +1344,8 @@ export function registerModelPickerTools(
           health,
           liveConfig,
           scope,
+          capabilityStore,
+          exec.signal,
         )
         agentOptions.provider = autoSelection.decision.provider
         agentOptions.model = autoSelection.decision.model
@@ -1292,12 +1398,45 @@ export function registerModelPickerTools(
         ...maxDepth !== undefined ? { maxDepth } : {},
       }
 
-      const activation = (options: Record<string, unknown>): Promise<SubagentActivation> =>
+      // Resolve (lazily) and inject the reasoning effort for the auto path.
+      // Called for every dispatch — the INITIAL pick and any escalation /
+      // reroute that overrides the model — so the effort always tracks the
+      // model actually dispatched. A store hit costs nothing; only a first
+      // encounter pays one `resolveModelInfo` (strategy A). A model with no
+      // externally-settable effort (dynamic / none) gets NO `reasoningEffort`
+      // key: forcing one on it would pin a self-adjusting model, and the host
+      // drops an inherited effort on a provider/model change anyway, so the
+      // key must be explicit per dispatch or absent.
+      const withEffort = async (options: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        const merged: Record<string, unknown> = { ...request.agentOptions, ...options }
+        if (autoSelection === undefined) return merged
+        const prov = typeof merged.provider === 'string' ? merged.provider : ''
+        const mdl = typeof merged.model === 'string' ? merged.model : ''
+        if (prov.length === 0 || mdl.length === 0) return merged
+        const llm = ctx.get('llm')
+        if (llm === undefined) return merged
+        // Assignment selection validated its effort against this exact route.
+        if ('reasoningEffort' in options) {
+          if (options.reasoningEffort === undefined) delete merged.reasoningEffort
+          return merged
+        }
+        if (autoSelection.decision.taskType && autoSelection.decision.provider === prov && autoSelection.decision.model === mdl) {
+          if (autoSelection.decision.effort !== undefined) merged.reasoningEffort = ReasoningEffortId(autoSelection.decision.effort)
+          return merged
+        }
+        const record = await resolveCapability(llm, capabilityStore, prov, mdl, Date.now, exec.signal)
+        const effort = effortForTier(record, autoSelection.decision.tier)
+        if (effort !== undefined) merged.reasoningEffort = ReasoningEffortId(effort)
+        else delete merged.reasoningEffort
+        return merged
+      }
+
+      const activation = async (options: Record<string, unknown>): Promise<SubagentActivation> =>
         ctx.subagents.startActivation({
           ...request,
           provider: fixedConfig.subagentProvider,
           label: args.description,
-          agentOptions: { ...request.agentOptions, ...options },
+          agentOptions: await withEffort(options),
           signal: exec.signal,
           delivery: 'caller',
         })
@@ -1332,9 +1471,13 @@ export function registerModelPickerTools(
           ...request,
           provider: fixedConfig.subagentProvider,
           label: args.description,
+          agentOptions: await withEffort({}),
           signal: exec.signal,
           delivery: 'parent',
         })
+        // Persist any capability record resolved during this dispatch so the
+        // next session reuses it instead of paying for another resolve.
+        capabilityStore.flush()
         return {
           kind: 'continuable',
           subagentId: String(started.childId),
@@ -1354,6 +1497,9 @@ export function registerModelPickerTools(
         health,
         scope,
       )
+      // Persist any capability record resolved during this dispatch (initial,
+      // escalation, or reroute) so the next session reuses it.
+      capabilityStore.flush()
       // The recovery flow may have escalated or rerouted, which updates the
       // audit decision — prefer that over the original decision.
       const recoveredAuto = attempt.auto
@@ -1393,7 +1539,7 @@ export function registerModelPickerTools(
         type ProviderCatalogEntry = {
           provider: string
           name: string
-          models: Array<{ id: string; name: string; cost: string; speed: string; strength: string; specialty: string[]; contextWindow?: string }>
+          models: Array<{ id: string; name: string; cost: string; speed: string; strength: string; specialty: string[]; contextWindow?: string; efforts?: string[]; defaultEffort?: string; dynamicEffort?: boolean }>
           error?: string
           health?: string
           failingClass?: string
@@ -1409,6 +1555,7 @@ export function registerModelPickerTools(
           : undefined
         const scope = routeScope(ctx, exec.agent?.session, parentRoute)
         const routes = llm.listProviders()
+        const assignments = getConfig().taskAssignments
         const wanted = args.provider
         const providers: ProviderCatalogEntry[] = []
         for (const route of routes) {
@@ -1419,11 +1566,17 @@ export function registerModelPickerTools(
           try {
             const listed = await llm.listModels(route.id)
             const allowed = scope.enforced ? filterAllowedModels(scope, route.id, listed) : listed
-            models = allowed.map(model => ({
-              id: model.id,
-              name: model.name,
-              ...modelMeta(model.id),
-            }))
+            models = allowed.map(model => {
+              const record = capabilityStore.get(route.id, model.id)
+              return {
+                id: model.id,
+                name: model.name,
+                ...modelMeta(model.id),
+                // Listing a catalog never probes capabilities, including task-tag efforts.
+                ...effortTag(record),
+                taskTags: taskTags(route.id, model.id, record, assignments),
+              }
+            })
           } catch (cause) {
             error = String(cause)
           }
@@ -1463,11 +1616,11 @@ export function registerModelPickerTools(
   // recommend tool (ROADMAP 2a): task → ranked provider/model suggestion.
   disposers.push(ctx.tools.register(defineTool({
     name: fixedConfig.recommendToolName,
-    description: 'Recommend the most suitable LLM provider/model routes for a task. Prefers a lightweight '
+    description: 'Recommend the most suitable LLM provider/model routes for a task. Tries ordered task assignments, then inferred specialists for unassigned tasks. Otherwise prefers a lightweight '
       + 'classifier (best-effort: a one-shot LLM call choosing from the live catalog) and degrades to a '
       + 'naming heuristic when the catalog is empty or the classifier times out/fails — it never throws on '
       + 'a classifier fault. Returns a ranked list (default top 3) with a per-pick reason plus derived '
-      + 'cost/speed/strength/specialty metadata, a `source` field (`llm` or `heuristic`), and an optional '
+      + 'cost/speed/strength/specialty metadata, a `source` field (`assignment`, `inferred`, `llm` or `heuristic`), and an optional '
       + '`note` explaining any degradation. Pass `provider` to restrict candidates to one route; pass `n` '
       + `to change the result count. Advisory only: feed the top pick's provider/model into `
       + `'${fixedConfig.toolName}'.`,
@@ -1491,7 +1644,7 @@ export function registerModelPickerTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     isConcurrencySafe: () => true,
-    async execute(args: { task: string; provider?: string; n?: number }, exec) {
+    async execute(args: { task: string; provider?: string; n?: number }, exec): Promise<JsonValue> {
       // Recommendations are meant to be fed straight back into
       // `subagent_model`, and the classifier is a real paid LLM call, so the
       // whole run is confined to the Session's authorized routes.
@@ -1508,6 +1661,19 @@ export function registerModelPickerTools(
           recommendations: [],
           note: `provider "${args.provider}" is not authorized for this Session — allowed: ${allowedSummary(scope)}`,
         }
+      }
+      const config = getConfig()
+      const select = taskSelector(ctx, config, scope, health, capabilityStore, exec.signal, args.task,
+        args.provider, classifyTier('', args.task))
+      const n = args.n !== undefined && Number.isSafeInteger(args.n) && args.n > 0 ? Math.min(args.n, MAX_RECOMMEND_COUNT) : DEFAULT_RECOMMEND_COUNT
+      const selected = await select(n)
+      if (selected.length) {
+        const recommendations = selected.map(({ source: _source, ...pick }) => {
+          const meta = modelMeta(pick.model)
+          return { ...pick, ...meta, tier: tierOf(meta) }
+        })
+        capabilityStore.flush()
+        return { source: selected[0]!.source, taskType: selected[0]!.taskType, recommended: recommendations[0]!, recommendations }
       }
       return recommend(ctx, args, exec, health, getConfig, recommendCache, scopeStore, scope)
     },

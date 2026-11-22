@@ -3,7 +3,7 @@
 [简体中文](README.md) | English
 
 [![npm version](https://img.shields.io/npm/v/dsh-subagent-router)](https://www.npmjs.com/package/dsh-subagent-router)
-[![GitHub stars](https://img.shields.io/github/stars/NinjaSln-labs/dsh-subagent-router?style=social)](https://github.com/NinjaSln-labs/dsh-subagent-router)
+[![GitHub stars](https://img.shields.io/github/stars/NeiKos083/dsh-subagent-router?style=social)](https://github.com/NeiKos083/dsh-subagent-router)
 
 Model-routed subagent delegation for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The shipped `subagent` tool inherits the parent's model route; this plugin adds a sibling tool that lets the delegating model pick the child's LLM **provider**, **model**, and **output cap** per call (or hand the choice to the built-in `model: "auto"` routing policy) — while everything else about the delegation (depth accounting, delegation policy, continuable background children, results) stays exactly on the standard `ctx.subagents` seam.
 
@@ -38,6 +38,19 @@ Delegating model choice to a deterministic, auditable policy — no extra LLM ca
 7. **Failure-detail passthrough**: a failed child no longer reduces to "subagent run failed" — observable failures (`start` rejections, infrastructure faults) are classified (quota / rate-limit / auth / context / server / timeout / transport) and **sanitized** into the tool result (including HTTP status and retry-after), so the caller sees "provider rate-limited (http 429)" instead of misjudging a quota problem as an execution failure.
 
 The policy is deliberately conservative: it stays on the calling agent's own model by default, upgrades only when the task clearly demands more than a weak parent model can offer, never hides its reasoning — and reroutes decisively once a route is proven unhealthy instead of blindly retrying.
+
+### Assign models by task
+
+In plugin settings, add ordered candidates for retrieval/summarization, rewriting, coding, debugging, architecture, or math. Each candidate needs a model ID and can specify a provider and reasoning effort. For example, replace the IDs below with values from your catalog.
+
+```yaml
+taskAssignments:
+  debugging:
+    - { provider: my-provider, model: my-model, effort: high }
+    - { provider: my-provider, model: fallback-model }
+```
+
+`subagent_recommend` and `model: "auto"` share the same candidate order. A match selects a healthy route authorized for the session and skips the LLM classifier. An explicit effort must be advertised by the provider. Leave effort blank for models that manage it themselves. Without a list for the detected task, the router can match models by capability. An `inferred` catalog tag is a heuristic, not a benchmark result. An exhausted manual list, an ambiguous task, or no reliable match falls back to the existing selection process.
 
 ## Install
 

@@ -9,6 +9,9 @@
  * plugin's own logic — the `SubagentActivationSpec` it assembles, the
  * authorization filter, the auto tiering, and the failure recovery.
  */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -841,6 +844,7 @@ describe('dsh-subagent-router Session authorization', () => {
 })
 
 describe('dsh-subagent-router catalog tool', () => {
+  const taskTags = [{ taskType: 'retrieval', source: 'inferred' }, { taskType: 'rewrite', source: 'inferred' }]
   it('lists every registered provider with its models', async () => {
     const { ctx } = await setup()
     const result = await callTool(ctx, 'subagent_models', {})
@@ -857,13 +861,13 @@ describe('dsh-subagent-router catalog tool', () => {
       {
         provider: 'deepseek-official',
         name: 'DeepSeek',
-        models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', cost: 'low', speed: 'fast', strength: 'light', specialty: [], contextWindow: '128k' }],
+        models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', cost: 'low', speed: 'fast', strength: 'light', specialty: [], contextWindow: '128k', taskTags }],
         health: 'healthy',
       },
       {
         provider: 'pi-ai-cn',
         name: 'PI AI CN',
-        models: [{ id: 'pi-3-mini', name: 'PI 3 Mini', cost: 'low', speed: 'fast', strength: 'light', specialty: [] }],
+        models: [{ id: 'pi-3-mini', name: 'PI 3 Mini', cost: 'low', speed: 'fast', strength: 'light', specialty: [], taskTags }],
         health: 'healthy',
       },
     ])
@@ -877,7 +881,7 @@ describe('dsh-subagent-router catalog tool', () => {
       providers: [{
         provider: 'pi-ai-cn',
         name: 'PI AI CN',
-        models: [{ id: 'pi-3-mini', name: 'PI 3 Mini', cost: 'low', speed: 'fast', strength: 'light', specialty: [] }],
+        models: [{ id: 'pi-3-mini', name: 'PI 3 Mini', cost: 'low', speed: 'fast', strength: 'light', specialty: [], taskTags }],
         health: 'healthy',
       }],
     })
@@ -899,7 +903,141 @@ describe('dsh-subagent-router catalog tool', () => {
   })
 })
 
+describe('shared task selection', () => {
+  const task = 'Implement a parser'
+  const route = (id: string, names: string[]) => ({ id, name: id, models: names.map(model => ({ id: model, name: model })) })
+  const recommendTask = async (ctx: Context, args: Record<string, unknown> = {}, agent: unknown = fakeAgent) => {
+    const result = await callTool(ctx, 'subagent_recommend', { task, ...args }, agent)
+    expect(result.isError).toBe(false)
+    return JSON.parse(text(result))
+  }
+
+  it('scans beyond the shortlist in assignment order and agrees on the advertised effort', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'assignment-test-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      const models = Array.from({ length: 25 }, (_, i) => 'opaque-' + i)
+      const { ctx, provider } = await setup({ taskAssignments: { coding: [
+        { model: 'opaque-1' }, { model: 'opaque-2', effort: 'invented' },
+        { model: 'opaque-24', effort: 'quiet' }, { model: 'opaque-0' },
+      ] } }, { routes: [route('catalog', models)], policy: models.filter(m => m !== 'opaque-1').map(model => ({ provider: 'catalog', model })) })
+      const agent = fakeAgentWithSession({ provider: 'catalog', model: 'opaque-0' })
+      const resolve = vi.fn(async (_provider: string, _model: string) => ({ reasoning: {
+        efforts: [{ id: 'quiet', name: 'Quiet' }, { id: 'deep', name: 'Deep' }],
+      } }))
+      Object.assign(ctx.get('llm')!, { resolveModelInfo: resolve })
+      await callTool(ctx, 'subagent_models', {}, agent)
+      expect(resolve).not.toHaveBeenCalled()
+      const result = await recommendTask(ctx, { n: 2 }, agent)
+      expect(result.source).toBe('assignment')
+      expect(result.recommendations).toMatchObject([
+        { taskType: 'coding', model: 'opaque-24', effort: 'quiet' },
+        { taskType: 'coding', model: 'opaque-0', effort: 'deep' },
+      ])
+      expect(result.recommended).toEqual(result.recommendations[0])
+      const delegated = await callTool(ctx, 'subagent_model', { model: 'auto', prompt: task, description: 'parser' }, agent)
+      expect(text(delegated)).toContain('taskType=coding effort=quiet')
+      expect(provider.starts[0]?.agentOptions).toMatchObject({ provider: 'catalog', model: 'opaque-24', reasoningEffort: 'quiet' })
+      expect(resolve.mock.calls.map(([, model]) => model)).toEqual(['opaque-2', 'opaque-24', 'opaque-0'])
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('restricts both entry points by provider and reselects a healthy assignment after quota failure', async () => {
+    const { ctx, provider } = await setup({ taskAssignments: { coding: [
+      { provider: 'first', model: 'alpha' }, { provider: 'last', model: 'beta' },
+    ] } }, { routes: [route('middle', ['other']), route('first', ['alpha']), route('last', ['beta'])] })
+    const restricted = await recommendTask(ctx, { provider: 'last' })
+    expect(restricted.recommendations).toMatchObject([{ provider: 'last', model: 'beta' }])
+    const call = (args = {}) => callTool(ctx, 'subagent_model', { model: 'auto', prompt: task, description: 'parser', ...args }, fakeAgent)
+    await call({ provider: 'last' })
+    expect(provider.starts[0]?.agentOptions).toMatchObject({ provider: 'last', model: 'beta' })
+    provider.rejectAtIndex = [1]
+    provider.rejectCause = new LlmError('quota exhausted', 'QUOTA')
+    const result = await call()
+    expect(result.isError).toBe(false)
+    expect(text(result)).toContain('rerouted from first')
+    expect(provider.starts.slice(1).map(s => s.agentOptions)).toEqual([{ provider: 'first', model: 'alpha' }, { provider: 'last', model: 'beta' }])
+    expect((await recommendTask(ctx)).recommended).toMatchObject({ provider: 'last', model: 'beta' })
+  })
+
+  it('revalidates the effort on the retry route instead of carrying it from the failed route', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'reroute-test-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      const { ctx, provider } = await setup({ taskAssignments: { coding: [
+        { provider: 'first', model: 'same', effort: 'high' },
+        { provider: 'second', model: 'same', effort: 'high' },
+        { provider: 'second', model: 'same', effort: 'low' },
+      ] } }, { routes: [route('first', ['same']), route('second', ['same'])] })
+      Object.assign(ctx.get('llm')!, { resolveModelInfo: async (id: string) => ({ reasoning: {
+        efforts: [{ id: id === 'first' ? 'high' : 'low', name: 'Only available effort' }],
+      } }) })
+      provider.rejectFirstCount = 1
+      provider.rejectCause = new LlmError('quota exhausted', 'QUOTA')
+      const result = await callTool(ctx, 'subagent_model', { model: 'auto', prompt: task, description: 'parser' }, fakeAgent)
+      expect(result.isError).toBe(false)
+      expect(text(result)).toContain('taskType=coding effort=low')
+      expect(provider.starts.map(s => s.agentOptions)).toEqual([
+        { provider: 'first', model: 'same', reasoningEffort: 'high' },
+        { provider: 'second', model: 'same', reasoningEffort: 'low' },
+      ])
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('uses a fitting specialist only without an overriding assignment or legacy tier pick', async () => {
+    const routes = [route('test', ['opaque', 'test-coder'])]
+    const agent = fakeAgentWithSession({ provider: 'test', model: 'opaque' })
+    for (const [config, expected] of [
+      [{}, 'test-coder'],
+      [{ taskAssignments: { coding: [{ model: 'missing' }] } }, 'opaque'],
+      [{ autoTierPicks: { complex: ['opaque'] } }, 'opaque'],
+    ] as Array<[ModelPickerConfig, string]>) {
+      const { ctx, provider } = await setup(config, { routes })
+      if (expected === 'test-coder') expect((await recommendTask(ctx)).recommended).toMatchObject({ model: expected, taskType: 'coding' })
+      const result = await callTool(ctx, 'subagent_model', { model: 'auto', prompt: task, description: 'parser' }, agent)
+      expect(result.isError).toBe(false)
+      expect(provider.starts[0]?.agentOptions).toMatchObject({ model: expected })
+    }
+  })
+})
+
 describe('dsh-subagent-router auto selection (model "auto")', () => {
+  it.each([true, false])('reuses effort metadata after remount (selectable=%s)', async selectable => {
+    const home = mkdtempSync(join(tmpdir(), 'router-test-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      const resolve = vi.fn(async () => selectable
+        ? { reasoning: { efforts: [{ id: 'careful', name: 'Careful' }] } }
+        : {})
+      for (const background of [false, true]) {
+        const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
+        Object.assign(ctx.get('llm')!, { resolveModelInfo: resolve })
+        const before = resolve.mock.calls.length
+        const catalog = await callTool(ctx, 'subagent_models', {})
+        expect(catalog.isError).toBe(false)
+        expect(resolve).toHaveBeenCalledTimes(before)
+        if (background) expect(text(catalog)).toContain(selectable ? 'careful' : 'dynamicEffort')
+        const result = await callTool(ctx, 'subagent_model', {
+          description: 'say hi', prompt: 'hi', provider: 'deepseek-official', model: 'auto', run_in_background: background,
+        }, fakeAgent)
+        expect(result.isError).toBe(false)
+        const options = provider.starts[0]!.agentOptions
+        if (selectable) expect(options).toHaveProperty('reasoningEffort', 'careful')
+        else expect(options).not.toHaveProperty('reasoningEffort')
+        expect(resolve).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('picks the cheapest model for a trivial task and records the audit line', async () => {
     const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
     const result = await callTool(ctx, 'subagent_model', {
