@@ -459,7 +459,7 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
   const disabled = !snapshot.writable || snapshot.status !== 'ready'
 
   // Only routes that advertise at least one model are worth ordering: a route
-  // with an empty catalog (e.g. `deepseek-account`) can never serve a pick.
+  // with an empty catalog (e.g. `example-route`) can never serve a pick.
   const providerOptions: readonly Opt[] = catalog.groups
     .filter(g => g.models.length > 0)
     .map(g => ({ value: g.id, label: g.name }))

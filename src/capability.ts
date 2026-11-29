@@ -86,18 +86,22 @@ export async function resolveCapability(
  * no externally-settable effort (dynamic / none) — in which case the caller
  * must pass no `reasoningEffort` at all.
  *
- * `efforts` is ordered least→greatest (host contract), so the tier rung maps
- * linearly onto the available efforts: trivial → lowest, complex → highest,
- * light/standard proportionally between. A single advertised effort is always
- * chosen; an empty list yields `undefined`.
+ * The host advertises efforts least→greatest. Map within the allowed prefix:
+ * ordinary work stops at high (or before the first premium rung if high is
+ * absent). Only affirmative exceptional difficulty may select an advertised
+ * max; xhigh is never an automatic substitute for a missing max.
  */
-export function effortForTier(record: CapabilityRecord | undefined, tier: EffortTier): string | undefined {
-  if (record === undefined || record.dynamicEffort || record.efforts.length === 0) return undefined
-  const n = record.efforts.length
-  if (n === 1) return record.efforts[0]
-  const level = TIER_LEVEL[tier]
-  const index = Math.round((level / 3) * (n - 1))
-  return record.efforts[index]
+export function effortForTier(record: CapabilityRecord | undefined, tier: EffortTier, allowMax = false): string | undefined {
+  if (!record || record.dynamicEffort) return undefined
+  const { efforts } = record
+  if (allowMax) {
+    const max = efforts.find(id => /^max$/i.test(id))
+    if (max !== undefined) return max
+  }
+  const boundary = efforts.findIndex(id => /^(?:high|xhigh|max)$/i.test(id))
+  const count = boundary < 0 ? efforts.length : boundary + (/^high$/i.test(efforts[boundary]!) ? 1 : 0)
+  if (!count) return undefined
+  return efforts[Math.round(TIER_LEVEL[tier] / 3 * (count - 1))]
 }
 
 /**

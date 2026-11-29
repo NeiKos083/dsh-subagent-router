@@ -54,7 +54,7 @@ function context(options: {
   return ctx
 }
 
-const parent: ModelRoute = { provider: 'workbuddy', model: 'deepseek-v4.1-flash' }
+const parent: ModelRoute = { provider: 'workbuddy', model: 'fixture-parent-lite' }
 
 describe('routeKey', () => {
   it('identifies a route by the pair, not the model id', () => {
@@ -67,8 +67,8 @@ describe('routeScope', () => {
   it('stays unenforced when the host has no policy owner', () => {
     const scope = routeScope(context({ policyOwner: false }), session, parent)
     expect(scope.enforced).toBe(false)
-    expect(isRouteAllowed(scope, { provider: 'bgp-claude', model: 'claude-opus-5-5' })).toBe(true)
-    expect(isProviderAllowed(scope, 'bgp-claude')).toBe(true)
+    expect(isRouteAllowed(scope, { provider: 'fixture-west', model: 'fixture-ember-pro' })).toBe(true)
+    expect(isProviderAllowed(scope, 'fixture-west')).toBe(true)
   })
 
   it('stays unenforced when the caller has no Session', () => {
@@ -93,12 +93,12 @@ describe('routeScope', () => {
   })
 
   it('reads the recorded routes', () => {
-    const scope = routeScope(context({ state: [{ provider: 'bgp', model: 'gpt-6.2-sol' }] }), session, parent)
-    expect(scope.routes).toEqual([{ provider: 'bgp', model: 'gpt-6.2-sol' }])
+    const scope = routeScope(context({ state: [{ provider: 'fixture-east', model: 'fixture-reed-lite' }] }), session, parent)
+    expect(scope.routes).toEqual([{ provider: 'fixture-east', model: 'fixture-reed-lite' }])
   })
 
   it('rejects a malformed recorded policy instead of trusting it', () => {
-    for (const state of [[{ provider: 'bgp' }], [{ model: 'x' }], [{ provider: '', model: 'x' }], [null], [{}]]) {
+    for (const state of [[{ provider: 'fixture-east' }], [{ model: 'x' }], [{ provider: '', model: 'x' }], [null], [{}]]) {
       const scope = routeScope(context({ state }), session, parent)
       expect(scope.routes, JSON.stringify(state)).toBeUndefined()
     }
@@ -118,8 +118,8 @@ describe('no policy recorded → parent route only', () => {
   })
 
   it('refuses another provider', () => {
-    expect(isRouteAllowed(scope, { provider: 'bgp-claude', model: 'claude-opus-5-5' })).toBe(false)
-    expect(isProviderAllowed(scope, 'bgp-claude')).toBe(false)
+    expect(isRouteAllowed(scope, { provider: 'fixture-west', model: 'fixture-ember-pro' })).toBe(false)
+    expect(isProviderAllowed(scope, 'fixture-west')).toBe(false)
   })
 
   it('refuses another model on the parent provider', () => {
@@ -127,7 +127,7 @@ describe('no policy recorded → parent route only', () => {
   })
 
   it('refuses the same model id on another provider (pairs, not names)', () => {
-    expect(isRouteAllowed(scope, { provider: 'deepseek-account', model: parent.model })).toBe(false)
+    expect(isRouteAllowed(scope, { provider: 'fixture-account', model: parent.model })).toBe(false)
   })
 
   it('refuses everything when the parent route is unknown', () => {
@@ -138,16 +138,16 @@ describe('no policy recorded → parent route only', () => {
   })
 
   it('filters the catalog down to the parent route', () => {
-    const models = [{ id: parent.model }, { id: 'hy4flash' }, { id: 'deepseek-v4-pro' }]
+    const models = [{ id: parent.model }, { id: 'hy4flash' }, { id: 'fixture-spare-pro' }]
     expect(filterAllowedModels(scope, parent.provider, models)).toEqual([{ id: parent.model }])
   })
 })
 
 describe('recorded policy → exactly those pairs', () => {
   const routes: ModelRoute[] = [
-    { provider: 'bgp', model: 'gpt-6.2-astra' },
-    { provider: 'bgp', model: 'gpt-6.2-sol' },
-    { provider: 'workbuddy', model: 'deepseek-v4.1-flash' },
+    { provider: 'fixture-east', model: 'fixture-orbit-pro' },
+    { provider: 'fixture-east', model: 'fixture-reed-lite' },
+    { provider: 'workbuddy', model: 'fixture-parent-lite' },
   ]
   const scope = routeScope(context({ state: routes }), session, parent)
 
@@ -156,29 +156,29 @@ describe('recorded policy → exactly those pairs', () => {
   })
 
   it('allows a provider that hosts at least one recorded pair', () => {
-    expect(isProviderAllowed(scope, 'bgp')).toBe(true)
-    expect(isProviderAllowed(scope, 'bgp-claude')).toBe(false)
+    expect(isProviderAllowed(scope, 'fixture-east')).toBe(true)
+    expect(isProviderAllowed(scope, 'fixture-west')).toBe(false)
   })
 
   it('refuses an unrecorded model on an allowed provider', () => {
-    expect(isRouteAllowed(scope, { provider: 'bgp', model: 'gpt-6.2-ultra' })).toBe(false)
+    expect(isRouteAllowed(scope, { provider: 'fixture-east', model: 'fixture-denied-max' })).toBe(false)
   })
 
   it('refuses a recorded model id on an unrecorded provider', () => {
-    expect(isRouteAllowed(scope, { provider: 'bgp-claude', model: 'gpt-6.2-sol' })).toBe(false)
+    expect(isRouteAllowed(scope, { provider: 'fixture-west', model: 'fixture-reed-lite' })).toBe(false)
   })
 
   it('filters a provider catalog down to the recorded pairs on that provider', () => {
-    const models = [{ id: 'gpt-6.2-astra' }, { id: 'gpt-6.2-sol' }, { id: 'gpt-6.2-ultra' }]
-    expect(filterAllowedModels(scope, 'bgp', models)).toEqual([{ id: 'gpt-6.2-astra' }, { id: 'gpt-6.2-sol' }])
+    const models = [{ id: 'fixture-orbit-pro' }, { id: 'fixture-reed-lite' }, { id: 'fixture-denied-max' }]
+    expect(filterAllowedModels(scope, 'fixture-east', models)).toEqual([{ id: 'fixture-orbit-pro' }, { id: 'fixture-reed-lite' }])
   })
 
   it('filters a wholly unauthorized provider down to nothing', () => {
-    expect(filterAllowedModels(scope, 'bgp-claude', [{ id: 'claude-opus-5-5' }])).toEqual([])
+    expect(filterAllowedModels(scope, 'fixture-west', [{ id: 'fixture-ember-pro' }])).toEqual([])
   })
 
   it('keeps the catalog order of the allowed entries', () => {
-    const models = [{ id: 'deepseek-v4-pro' }, { id: 'hy4flash-free' }, { id: 'hy4flash' }]
+    const models = [{ id: 'fixture-spare-pro' }, { id: 'hy4flash-free' }, { id: 'hy4flash' }]
     const scopeOnWorkbuddy = routeScope(
       context({ state: [{ provider: 'workbuddy', model: 'hy4flash' }, { provider: 'workbuddy', model: 'hy4flash-free' }] }),
       session,
@@ -193,7 +193,7 @@ describe('recorded policy → exactly those pairs', () => {
   it('copies the catalog instead of aliasing it when unenforced', () => {
     const open = routeScope(context({ policyOwner: false }), session, parent)
     const models = [{ id: 'a' }]
-    const filtered = filterAllowedModels(open, 'bgp', models)
+    const filtered = filterAllowedModels(open, 'fixture-east', models)
     expect(filtered).toEqual(models)
     expect(filtered).not.toBe(models)
   })
@@ -202,23 +202,23 @@ describe('recorded policy → exactly those pairs', () => {
 describe('refusal messages', () => {
   it('explains the parent-only fallback when no policy is recorded', () => {
     const scope = routeScope(context({ state: null }), session, parent)
-    const message = notAllowedMessage('subagent_model', { provider: 'bgp-claude', model: 'claude-opus-5-5' }, scope)
-    expect(message).toContain('child LLM route "bgp-claude/claude-opus-5-5" is not allowed for this Session')
+    const message = notAllowedMessage('subagent_model', { provider: 'fixture-west', model: 'fixture-ember-pro' }, scope)
+    expect(message).toContain('child LLM route "fixture-west/fixture-ember-pro" is not allowed for this Session')
     expect(message).toContain('no model-selection policy is recorded')
     expect(message).toContain('limited to this agent\'s own route')
   })
 
   it('omits the parent-only hint when a policy exists', () => {
-    const scope = routeScope(context({ state: [{ provider: 'bgp', model: 'gpt-6.2-sol' }] }), session, parent)
-    const message = notAllowedMessage('subagent_model', { provider: 'bgp', model: 'nope' }, scope)
-    expect(message).toBe('subagent_model: child LLM route "bgp/nope" is not allowed for this Session')
+    const scope = routeScope(context({ state: [{ provider: 'fixture-east', model: 'fixture-reed-lite' }] }), session, parent)
+    const message = notAllowedMessage('subagent_model', { provider: 'fixture-east', model: 'nope' }, scope)
+    expect(message).toBe('subagent_model: child LLM route "fixture-east/nope" is not allowed for this Session')
   })
 
   it('summarizes what is authorized', () => {
     expect(allowedSummary(routeScope(context({ state: null }), session, parent)))
-      .toBe('workbuddy/deepseek-v4.1-flash (no policy recorded)')
-    expect(allowedSummary(routeScope(context({ state: [{ provider: 'bgp', model: 'gpt-6.2-sol' }] }), session, parent)))
-      .toBe('bgp/gpt-6.2-sol')
+      .toBe('workbuddy/fixture-parent-lite (no policy recorded)')
+    expect(allowedSummary(routeScope(context({ state: [{ provider: 'fixture-east', model: 'fixture-reed-lite' }] }), session, parent)))
+      .toBe('fixture-east/fixture-reed-lite')
     expect(allowedSummary(routeScope(context({ policyOwner: false }), session, parent))).toBe('(not enforced)')
   })
 })

@@ -38,7 +38,7 @@ Backlog ──Sprint 计划──▶ 设计决策 ──▶ 实现 ──▶ DoD
 
 ## 任务路由验收
 
-变更 `taskAssignments` 时，使用同一会话授权和任务分别调用 `subagent_recommend` 和 `subagent_model(model: "auto")`。对比首选 provider、model 和 effort，并在测试中记录分类器调用次数。覆盖首选未授权、不健康、强度未广告和模型动态调节四种情况。目录查询只使用现有能力记录。
+变更 `taskAssignments` 时，使用同一会话授权和任务分别调用 `subagent_recommend` 和 `subagent_model(model: "auto")`。对比首选 provider、model 和 effort，并在测试中记录分类器调用次数。覆盖首选未授权、不健康、强度未广告和模型动态调节四种情况。目录查询只使用现有能力记录。 成本路由另测四字概括在「轻量可用」与「唯一授权强模型」两种目录中的实发 `agentOptions.reasoningEffort`、原样保留的 `maxTokens`，以及不可逆任务与显式策略的对照。普通自动任务含高返工成本最多 `high`，只在明确极难且有具体难点时放行广告的 `max`。覆盖缺 `high`、只有超限档、手动 `xhigh/max` 和重试换模型；同时核对推荐值、激活参数和成功重试的审计值。
 
 ## 3. 实现
 
@@ -48,7 +48,7 @@ Backlog ──Sprint 计划──▶ 设计决策 ──▶ 实现 ──▶ DoD
 - **沙箱禁用全局**：`setTimeout/setInterval/setImmediate/clearTimeout/clearInterval`（用 `ctx.timeout/ctx.interval`，`inject: ['timer']`）、`fetch`（用 `ctx.web`）、`process/Buffer`（用 btoa/atob/TextEncoder）、`require`（用服务）
 - 服务访问：`ctx.get(name)` + undefined 检查；硬依赖才 `inject`
 - 动态工具：`harness.defineTool()` 包装后再 `harness.registerTool(ctx, tool)`；`parameters` 根省略 `additionalProperties`
-- **每次 define 显式提供 `code.host` 和 `code.client`**（省略 client = UI 消失，踩过 4 次）
+- **每次 define 显式提供 `code.host` 和 `code.client`**（省略 client = UI 消失）
 - append 事件格式：先查系统同类事件再写（source/id/surfaceOp 对齐）
 
 ## 4. DoD（Definition of Done）——每迭代必须全部满足
@@ -104,63 +104,9 @@ Backlog → In Progress → Verify(DoD) → Done
               └── 未过 DoD：打回 ──┘
 ```
 
-## 部署纪律：profile 安装（2026-08-31 事故沉淀，2026-09 单库化适配）
+## 发布包验收
 
-> 事故：本地改了源码并 build，但 profile 里装的仍是 registry 旧版——**同版本号、不同内容**，版本校验完全失效，行为错位极难排查。根因是安装方式不统一（registry / file: 混用 + 无装后校验）。
-
-### 统一规则
-
-| 插件状态 | profile 安装方式 |
-|---|---|
-| 联调中（本目录有未提交改动） | `file:` 指向本目录源码目录 |
-| 已入库、未发版 | `file:` 指向本目录（仓库根即插件） |
-| 已发版且本目录 lib == 部署 lib | registry `^x.y.z` |
-
-安装一律走官方入口（内部 pnpm，禁裸 npm install——npm 会把 peerDependencies 装进 profile，产生第二套 `@deepseek-ai/*`，导致 Symbol 错配 unscoped、webserver 版本错配 400）：
-
-```bash
-dsh plugin --profile web install
-```
-
-### 装后自检（每次 install 后必跑）
-
-一键自检脚本（替代手工 diff，FAIL 即非零退出码）：
-
-```bash
-npm run check:deploy     # 全量（本单库即一个插件，等价 --pkg dsh-subagent-router）
-```
-
-FAIL 条件：① registry 安装且与本目录 lib 有差异（同版本号不同内容，硬拦截）；② profile 内 `@deepseek-ai/` 出现非 cosmokit/schemastery 包；③ `file:` 安装为软链，或源码 lib ≠ 部署 lib。
-
-手工命令（脚本不可用时的等价操作）：
-
-```bash
-# 1) 对齐：源码 lib == 部署 lib（改完源码必跑，diff 非空 = 事故前兆）
-diff -rq lib ~/.dsh/profiles/web/node_modules/dsh-subagent-router/lib
-
-# 2) 无宿主核心包阴影：此处只允许 cosmokit / schemastery
-ls ~/.dsh/profiles/web/node_modules/@deepseek-ai/
-
-# 3) file: 拷贝应为真实目录（pnpm 会剥离插件自带 node_modules，防遮蔽宿主）
-ls -la ~/.dsh/profiles/web/node_modules/ | grep dsh-subagent-router
-```
-
-### 强制执行（git hook）
-
-pre-commit 钩子（`.githooks/pre-commit`）：提交涉及 `src/`、`scripts/` 改动时自动跑 `check:deploy`，FAIL 拒绝提交（`lib/` 为构建产物已 ignore，故挂在 src 上）。启用方式：
-
-```bash
-git config core.hooksPath .githooks
-```
-
-中间态确需跳过时用 `git commit --no-verify`，并在提交说明注明"未部署，部署前需自检"。仓库根的 `AGENTS.md` 已内联规则摘要（指向本节）。
-
-### 关键认知
-
-- **版本号相同 ≠ 内容相同**：registry 包只在"发版→立即重装"闭环里可信；脱离闭环一律降级为 file: 直装
-- peer 永远由宿主 dsh 提供（fallback 在 `~/.dsh/profiles/node_modules/@deepseek-ai/`），profile 内不装宿主核心包；`npm ls` 报 missing peer 属预期（运行时由宿主解析）
-- **单库化说明**：monorepo 时代的 `pnpm-workspace.yaml` 及 `overrides`（32 条钉版本）是**多包 workspace 防双实例护栏**，本单库只有单一包、不是 workspace，**不需要** pnpm-workspace.yaml/overrides——peer 版本兼容由宿主 dsh 单点决定，peerDependencies 声明实际需求即可
-- `file:` 场景禁止手动软链：Node 按 realpath 解析会脱离 profile 的宿主 fallback，报 `Cannot find package '@deepseek-ai/...'`
+从[本仓库 Releases](https://github.com/NeiKos083/dsh-subagent-router/releases) 下载对应版本的插件 tgz，按 [README 的安装步骤](README.md#安装与首次配置) 加入独立的测试 profile。重载插件后新建顶层会话，检查三个工具可见，并用虚构任务比较推荐与派发结果。宿主挂载验证与模拟测试应分别记录，不公开本机配置或日志。
 
 ## 附录：高频坑速查表（回顾沉淀）
 
@@ -181,7 +127,6 @@ git config core.hooksPath .githooks
 | 运行时 import 宿主 `src/*.ts` | `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`（Node 拒绝 node_modules 下的类型剥离） | 授权语义在本仓 `src/authorization.ts` 自实现，不 import 宿主源码；只能用 `import type` 拿类型 |
 | 中文任务被系统性低估 | 一般中文 prompt 总落 `standard` 档，选不到强/弱模型 | verb-tier 动词中英双语字典 + 四档细分（trivial/light/standard/complex） |
 | 402 配额耗尽未触发换路 | 子代理失败却只记瞬态 `other`，5 分钟后恢复重试同 provider | 从 `SubagentResult.diagnostic` 提取失败证据分类为 `quota`，触发 autoReroute |
-| registry 装的插件改了源码没发版 | 同版本号不同内容，行为错位、版本校验失效 | `npm run check:deploy`（registry 差异 → FAIL）+ `.githooks/pre-commit` 硬拦截 + AGENTS.md 规则内联 |
 
 ## 维护
 

@@ -23,7 +23,7 @@ import type { ModelMeta } from './meta.ts'
 import { classifyFailure, failureLabel, sanitizeFailureDetail } from './failure.ts'
 import type { RouteHealthStore } from './health.ts'
 import type { ResolvedModelPickerConfig } from './index.ts'
-import { OPEN_SCOPE, isRouteAllowed, scopeSignature } from './authorization.ts'
+import { OPEN_SCOPE, isProviderAllowed, isRouteAllowed, scopeSignature } from './authorization.ts'
 import type { RouteScope } from './authorization.ts'
 import { buildSelectionScope, normalizeModelId } from './selection.ts'
 import type { SelectionEntry, SelectionTier } from './selection.ts'
@@ -143,22 +143,21 @@ export class LruCache<K, V> {
  */
 async function collectScope(
   llm: LlmService,
-  providerFilter: string | undefined,
+  providers: readonly string[],
   providerOrder: readonly string[],
   scope: RouteScope,
 ): Promise<SelectionEntry[]> {
   const models: Array<{ id: string; name: string; provider: string }> = []
-  for (const route of llm.listProviders()) {
-    if (providerFilter !== undefined && route.id !== providerFilter) continue
+  for (const provider of providers) {
     let listed: Array<{ id: string; name: string }>
     try {
-      listed = await llm.listModels(route.id)
+      listed = await llm.listModels(provider)
     } catch {
       continue // provider unusable right now — skip it
     }
     for (const model of listed) {
-      if (!isRouteAllowed(scope, { provider: route.id, model: model.id })) continue
-      models.push({ id: model.id, name: model.name, provider: route.id })
+      if (!isRouteAllowed(scope, { provider, model: model.id })) continue
+      models.push({ id: model.id, name: model.name, provider })
     }
   }
   return buildSelectionScope(models, providerOrder)
@@ -484,13 +483,18 @@ export async function recommend(
   // invalidated on `llm/adapters-updated`), then drop unhealthy routes. The
   // cache entry is per authorization range: a scope computed under one policy
   // must not be handed to a caller under another.
-  const scopeKey = `${scopeSignature(routeScope)}\u0000${args.provider ?? '*'}`
+  // Filter BEFORE family deduplication and the per-tier budget, so a dead
+  // winner never hides its healthy (possibly unlisted) fallback. Order and
+  // health can change without an adapters-updated event.
+  const providers = llm.listProviders().map(route => route.id).filter(id =>
+    (args.provider === undefined || args.provider === id) && isProviderAllowed(routeScope, id) && health.isHealthy(id))
+  const scopeKey = JSON.stringify([scopeSignature(routeScope), args.provider, config.autoProviderOrder, providers])
   let scope: SelectionEntry[]
   if (args.provider !== undefined) {
-    scope = await collectScope(llm, args.provider, config.autoProviderOrder, routeScope)
+    scope = await collectScope(llm, providers, config.autoProviderOrder, routeScope)
   } else {
     const cached = scopeStore.get(scopeKey)
-    scope = cached ?? await collectScope(llm, undefined, config.autoProviderOrder, routeScope)
+    scope = cached ?? await collectScope(llm, providers, config.autoProviderOrder, routeScope)
     if (cached === undefined) scopeStore.set(scopeKey, scope)
   }
   const candidates = scope.filter(entry => health.isHealthy(entry.provider))
@@ -504,7 +508,7 @@ export async function recommend(
     }
   }
 
-  const cacheKey = `${scopeSignature(routeScope)}\u0000${args.provider ?? '*'}\u0000${normalizeTask(args.task)}`
+  const cacheKey = JSON.stringify([scopeKey, n, normalizeTask(args.task)])
   const cached = cache.get(cacheKey)
   if (cached !== undefined) {
     return { ...cached, note: 'cached (normalized task)' }
@@ -523,6 +527,7 @@ export async function recommend(
   const parent = exec.agent?.options
   const classifiers: Array<{ provider: string; model: string }> = []
   if (typeof parent?.provider === 'string' && typeof parent?.model === 'string'
+    && health.isHealthy(parent.provider)
     && isRouteAllowed(routeScope, { provider: parent.provider, model: parent.model })) {
     classifiers.push({ provider: parent.provider, model: parent.model })
   }

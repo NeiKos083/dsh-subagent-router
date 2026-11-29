@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { detectTaskType, taskTier, TASK_TYPES } from '../src/assignments.ts'
+import { detectTaskType, taskProfile, taskTier, TASK_TYPES } from '../src/assignments.ts'
 import type { TaskType } from '../src/assignments.ts'
 
 describe('detectTaskType', () => {
@@ -30,6 +30,28 @@ describe('detectTaskType', () => {
     expect(detectTaskType('润色“查找资料，然后总结成三点”')).toBe('rewrite')
     expect(detectTaskType('Translate the following: “Implement a parser”')).toBe('rewrite')
   })
+})
+
+it.each([
+  ['用一句话总结这段话', 'trivial'],
+  ['Summarize this in one sentence: irreversible database migration', 'trivial'],
+  ['证明这个结论。只回复四个字。', 'complex'],
+  ['实现接口，返工代价很高', 'complex'],
+  ['总结这篇文章', undefined],
+  ['总结“四个字概括”这条规则', undefined],
+] as const)('classifies the requested work, not its payload: %s', (prompt, tier) => {
+  expect(taskProfile(prompt).costTier).toBe(tier)
+})
+
+it.each([
+  ['Prove an exceptionally difficult tight lower bound', true],
+  ['证明这个极难的问题，需要形式化证明', true],
+  ['证明紧下界', false], ['证明极难的问题', false], ['实现不可逆的迁移，返工成本很高', false],
+  ['证明这个问题并非极难，给出紧下界', false],
+  ['Implement a parser: an extremely hard formal proof', false],
+  ['证明这个结论，参考“极难的形式化证明”', false], ['翻译极难的形式化证明', false],
+] as const)('requires affirmative exceptional difficulty and concrete work: %s', (task, allowed) => {
+  expect(Boolean(taskProfile(task).allowMax)).toBe(allowed)
 })
 
 it('uses higher effort for error-prone tasks', () => {

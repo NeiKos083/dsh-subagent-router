@@ -24,7 +24,7 @@ export function taskTier(type: TaskType): EffortTier {
 // "design" also need a suitable object before they can select a specialist.
 const rules: ReadonlyArray<readonly [TaskType, RegExp]> = [
   ['retrieval', /^(?:summari[sz]e|look up|search for|retrieve|locate|find (?:where |(?:the |all )?(?:files?|docs?|definition|references?|sources?|locations?|usages?|documentation))|search (?:the |this |for ))\b/i],
-  ['retrieval', /^(?:(?:(?:把|将).{1,48}?)?(?:概括|总结)|检索|查找|查阅|搜索|查询|列出.{0,20}(?:文件|位置|出处|引用))/],
+  ['retrieval', /^(?:(?:(?:把|将).{1,48}?)?(?:(?:用|以)?(?:[一二两三四五六七八九十1-9]个?字|[一1]句话))?(?:概括|总结)|检索|查找|查阅|搜索|查询|列出.{0,20}(?:文件|位置|出处|引用))/],
   ['rewrite', /^(?:rewrite|rephrase|paraphrase|polish|translate)\b/i],
   ['rewrite', /^(?:(?:把|将).{1,48}?)?(?:改写|润色|翻译|压缩成)/],
   ['coding', /^(?:implement|refactor|write (?:.{0,32} )?(?:functions?|scripts?|code|tests?|classes?|parser|program)|(?:build|create|add) (?:.{0,32} )?(?:function|script|module|parser|tests?|endpoint|cli))\b/i],
@@ -37,11 +37,14 @@ const rules: ReadonlyArray<readonly [TaskType, RegExp]> = [
   ['math', /^(?:计算|证明|推导|求解|解方程|求.{0,24}(?:概率|积分|导数|极限|面积))/],
 ]
 
-export function detectTaskType(text: string): TaskType | undefined {
+function requestHead(text: string): string {
   // Quoted examples and pasted payloads following a colon are data. Preserve
   // their place so removing a quote cannot turn its suffix into an imperative.
-  const request = text.normalize('NFKC').replace(/```[\s\S]*?(?:```|$)|`[^`]*`|“[^”]*”|"[^"]*"|‘[^’]*’|(?<!\w)'[^'\n]*'|「[^」]*」/g, '…')
+  return text.normalize('NFKC').replace(/```[\s\S]*?(?:```|$)|`[^`]*`|“[^”]*”|"[^"]*"|‘[^’]*’|(?<!\w)'[^'\n]*'|「[^」]*」/g, '…')
     .replace(/^(?:task|goal|任务|目标)\s*:\s*/i, '').split(':', 1)[0] ?? ''
+}
+
+function taskTypeFromHead(request: string): TaskType | undefined {
   const hits = new Set<TaskType>()
   for (const part of request.split(/[。；;，,\n]|\.\s+|\band (?:then )?|\bthen |然后|并且|并(?=实现|改写|总结|修复|设计|计算)|再(?=实现|改写|总结|修复|设计|计算)/i)) {
     const goal = part.trim().replace(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:help me\s+)?/i, '')
@@ -51,4 +54,27 @@ export function detectTaskType(text: string): TaskType | undefined {
     else for (const [type, rule] of rules) if (rule.test(goal)) hits.add(type)
   }
   return hits.size === 1 ? hits.values().next().value : undefined
+}
+
+export function detectTaskType(text: string): TaskType | undefined {
+  return taskTypeFromHead(requestHead(text))
+}
+
+/** Cost signals describe requested work, not quoted input or the display label. */
+export function taskProfile(text: string): { type?: TaskType; costTier?: 'trivial' | 'complex'; allowMax?: true } {
+  const head = requestHead(text)
+  const type = taskTypeFromHead(head)
+  // Independent of model ranking: cost/risk alone does not make reasoning exceptional.
+  const demandingWork = type === 'math' || type === 'architecture' || type === 'debugging' || type === 'coding'
+  const extreme = /极难|极其困难|难度极高|\b(?:exceptionally|extremely) (?:hard|difficult)\b/i
+  const concrete = /形式化(?:证明|验证)|紧(?:致)?下界|并发交错|\b(?:formal (?:proof|verification)|tight lower bound|concurrent interleavings)\b/i
+  const denied = /(?:并非|不是|不算|并不).{0,8}(?:极难|极其困难|难度极高)|\bnot (?:an? )?(?:exceptionally|extremely)\b/i
+  const allowMax = demandingWork && extreme.test(head) && concrete.test(head) && !denied.test(head)
+  const expensiveRework = /(?:返工(?:成本|代价)?(?:很|较|极)?(?:高|大|昂贵)|不可逆|难以回滚|\b(?:irreversible|expensive rework|costly to redo)\b)/i.test(head)
+  if (expensiveRework || (type && taskTier(type) === 'complex')) return { type, costTier: 'complex', ...(allowMax && { allowMax: true }) }
+  const boundedSummary = /(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)(?:概括|总结)|(?:概括|总结|压缩)(?:成|为)?(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)|(?:用|以|仅回复)(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)|\b(?:one|four|[1-9])[- ](?:character|word|sentence)s?\b/i.test(head)
+  if ((type === 'rewrite' || type === 'retrieval') && boundedSummary) {
+    return { type, costTier: 'trivial' }
+  }
+  return { type, ...(allowMax && { allowMax: true }) }
 }

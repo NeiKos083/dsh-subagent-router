@@ -2,7 +2,6 @@
 
 [简体中文](README.md) | English
 
-[![npm version](https://img.shields.io/npm/v/dsh-subagent-router)](https://www.npmjs.com/package/dsh-subagent-router)
 [![GitHub stars](https://img.shields.io/github/stars/NeiKos083/dsh-subagent-router?style=social)](https://github.com/NeiKos083/dsh-subagent-router)
 
 Model-routed subagent delegation for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The shipped `subagent` tool inherits the parent's model route; this plugin adds a sibling tool that lets the delegating model pick the child's LLM **provider**, **model**, and **output cap** per call (or hand the choice to the built-in `model: "auto"` routing policy) — while everything else about the delegation (depth accounting, delegation policy, continuable background children, results) stays exactly on the standard `ctx.subagents` seam.
@@ -17,8 +16,8 @@ Model-routed subagent delegation for [DeepSeek Harness](https://github.com/deeps
 
 ### How model selection works
 
-- **`provider`** is hard-validated against the routes registered on `ctx.llm` (e.g. `deepseek-official`, or any pi-ai route your settings declare). An unknown route fails immediately with the list of registered ones.
-- **`model`** is passed through untouched. The harness treats model catalogs as advisory: the DeepSeek adapter accepts arbitrary model ids, while a pi-ai route rejects models its profile does not configure — so the provider itself owns model rejection, exactly as it does for your own session. `subagent_models` exists to make an informed choice possible.
+- **`provider`** is hard-validated against the routes registered on `ctx.llm` (for example, the fictional route `example-provider-a`). An unknown route fails immediately with the list of registered ones.
+- **`model`** is passed through untouched. The harness treats model catalogs as advisory: adapters may accept an unlisted ID or reject a model not in their configuration — so the provider itself owns model rejection, exactly as it does for your own session. `subagent_models` exists to make an informed choice possible.
 - **`max_tokens`** caps the child's output (positive integer), forwarded as `agentOptions.maxTokens`.
 - The child is created through `ctx.subagents.startActivation()` with `agentOptions = { provider, model, maxTokens }`. `resolveChildAgentOptions` in the harness merges per-child overrides over the parent's route, so an omitted field inherits. Background delegations use `delivery: 'parent'` (the activation's `name` is returned for `send_message` continuation); foreground delegations use `delivery: 'caller'` (await `result` and map `stopReason`).
 - **Session authorization**: the host's `subagentModelSelection` service records the routes a Session may delegate to as the `subagentModelSelectionPolicy` projection. The plugin reads that projection and filters every candidate (explicit route, `model: "auto"`, escalation ladder, failure reroute, catalog tool, recommender and its cache keys) by the full `(provider, model)` pair; **with no recorded policy only the caller's own route is allowed**. The final route is preflighted through `llm.resolveCallConfig` before dispatch.
@@ -29,7 +28,7 @@ Delegating model choice to a deterministic, auditable policy — no extra LLM ca
 
 1. **Resolve the provider**: the explicit `provider` argument, else the calling agent's own route (`parent.options.provider`). Requires the `llm` service.
 2. **Classify the task** into a tier: `trivial` (short task, ≤160 chars, no heavy markers), `complex` (≥1200 chars, or code fences / structured-output asks / reasoning verbs like analyze, design, debug, refactor, evaluate), else `standard`.
-3. **Anchor to the parent by default**: when the calling agent's options name a model on the resolved provider, that model is the choice — for `trivial`/`standard` tasks always, and for `complex` tasks when it already scores as a strong model (`pro` / `max` / `reason` / `think` / `ultra` / `code` / `turbo` / `large` / `deep`). Only two situations fall back to catalog picks (naming score: strong signals +1, cheap signals `flash`/`mini`/`lite`/`fast`/`small`/`quick`/`nano`/`light` −1; `trivial` takes the lowest, `complex` the highest, `standard` the first neutral): the parent names no model, or the task is `complex` and the parent's model is not a strong one (then the strongest catalog model is picked). An explicit `provider` that differs from the parent's route also drops the anchor (the parent's model no longer belongs to that group).
+3. **Cost-aware defaults**: for a four-character or one-sentence summary, prefer a healthy, authorized lightweight route; if only a strong route is available, use its lowest advertised effort. Diagnosis, architecture, proofs and explicitly costly-to-redo implementations favor strength first, then specialty. Ordinary work can keep the parent anchor. Configured task assignments and explicit tier picks/policies still take precedence. Model names are relative signals, not price quotes.
 4. **Audit**: every auto call records `auto: { provider, model, tier, reason, anchored?, escalatedFrom?, reroutedFrom?, rerouteReason? }` on the tool result, and the rendered text carries a `[auto]` line (with an `anchored` mark when the parent's own model was kept) — you can always ask why that model.
 5. **Failure recovery** (foreground calls only):
    - **Transient-failure escalation** (`autoEscalate` + `autoEscalationTiers`): on `rate-limit` / `server` / `timeout` / `transport` / unclassified failures, retry with the next tier up (`trivial → standard → complex`, at most `autoEscalationTiers` times, default 1) — but only when that pick scores **strictly stronger** than the current choice, so escalation never downgrades an anchored strong parent model. The retry result reports `escalatedFrom`. Background/continuable calls skip escalation (the failure is not visible to the call site).
@@ -52,10 +51,14 @@ taskAssignments:
 
 `subagent_recommend` and `model: "auto"` share the same candidate order. A match selects a healthy route authorized for the session and skips the LLM classifier. An explicit effort must be advertised by the provider. Leave effort blank for models that manage it themselves. Without a list for the detected task, the router can match models by capability. An `inferred` catalog tag is a heuristic, not a benchmark result. An exhausted manual list, an ambiguous task, or no reliable match falls back to the existing selection process.
 
+**Automatic reasoning effort:** Ordinary work, including irreversible or costly-to-redo tasks, is capped at `high`. If unavailable, choose within the advertised range below the cap; if no rung qualifies or the model adjusts dynamically, omit the override. Only an explicitly exceptional request with concrete evidence of difficulty (e.g. formal verification, a tight lower bound, or concurrent interleavings) can select an advertised `max`; `xhigh` is not a substitute. Retries use the target model’s own ladder. Manual assignments retain every advertised effort, including `xhigh` and `max`.
+
 ## Install
 
-```bash
-dsh plugin add dsh-subagent-router
+Download the plugin tarball from this repository’s [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases). For v0.7.0 select `dsh-subagent-router-0.7.0.tgz` under **Assets**, not a source archive. Replace both placeholders with your target profile name and the absolute path to the downloaded file:
+
+```sh
+dsh plugin --profile "<profile>" add "<absolute-path-to-tgz>"
 ```
 
 The bundle inserts one composition row (`subagent-router`). It consumes the host `tools` / `subagents` / `llm` registries and publishes nothing, so it belongs on the host plane (or in a preset's loose rows) and needs no isolate realm.
@@ -103,26 +106,26 @@ Example row:
   name: 'dsh-subagent-router'
 ```
 
-With model-routing priorities (configure to your own provider preferences):
+With model-routing priorities (all provider and model IDs below are fictional):
 
 ```yaml
 - id: subagent-router
   name: 'dsh-subagent-router'
   config:
-    autoProviderOrder: [deepseek-official, pi-ai-cn]   # provider priority
+    autoProviderOrder: [example-provider-a, example-provider-b]   # provider priority
     autoTierPolicy:
       trivial: cheapest        # trivial tasks always use the cheapest model
       standard: anchor         # ordinary tasks follow the parent model
       complex: strongest       # heavy tasks use the strongest model
     autoTierPicks:
-      complex: [deepseek-v4-pro, pi-3-maxi]  # optional: explicit heavy-task candidates
+      complex: [example-model-a, example-model-b]  # optional: explicit heavy-task candidates
 ```
 
 ## Example model flow
 
-1. `subagent_models` → lists `deepseek-official` (with its catalog) and any pi-ai routes.
-2. `subagent_model` with `{ description: "compare pricing", prompt: "...", provider: "deepseek-official", model: "deepseek-r1", max_tokens: 4000 }` → runs the child on that exact route and returns its output.
-3. `subagent_model` with `{ description: "say hi", prompt: "hi", provider: "deepseek-official", model: "auto" }` → stays on the calling agent's own model when it belongs to that provider (anchored, marked `anchored` in the `[auto]` line); otherwise the auto policy falls back to catalog picks and records `[auto] ...` with its reason.
+1. `subagent_models` → lists `example-provider-a` and other authorized routes with their catalogs.
+2. `subagent_model` with `{ description: "compare pricing", prompt: "...", provider: "example-provider-a", model: "example-model-c", max_tokens: 4000 }` → runs the child on that exact route and returns its output.
+3. `subagent_model` with `{ description: "say hi", prompt: "hi", provider: "example-provider-a", model: "auto" }` → stays on the calling agent's own model when it belongs to that provider (anchored, marked `anchored` in the `[auto]` line); otherwise the auto policy falls back to catalog picks and records `[auto] ...` with its reason.
 4. Omit `provider`/`model` to keep the child on your own route.
 
 ## Development
@@ -137,7 +140,7 @@ The test suite drives the real plugin body on a real `ToolRuntime` + `SubagentRu
 
 ## Roadmap
 
-Planned work for the auto-routing policy (catalog metadata, recommend tool, feedback loop, budgets): see [docs/ROADMAP.md](./docs/ROADMAP.md); release history in [PUBLISHING.md](./PUBLISHING.md). Handoff notes (the `.handoff/` store) are local-private and are not in the repo or the npm package.
+Planned work for the auto-routing policy (catalog metadata, recommend tool, feedback loop, budgets): see [docs/ROADMAP.md](./docs/ROADMAP.md); release history in [PUBLISHING.md](./PUBLISHING.md).
 
 ## License
 

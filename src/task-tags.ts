@@ -22,8 +22,19 @@ function fit(taskType: TaskType, { strength, specialty }: ModelMeta): number {
 }
 
 /** Pure ranking of a caller-filtered catalog. Equal fits retain provider preference / input order. */
-export function rankInferredRoutes<T extends { provider: string; model: string }>(taskType: TaskType, candidates: readonly T[]): T[] {
-  return candidates.map(route => ({ route, score: fit(taskType, modelMeta(route.model)) }))
+export function rankInferredRoutes<T extends { provider: string; model: string }>(
+  taskType: TaskType, candidates: readonly T[], costTier?: 'trivial' | 'complex',
+): T[] {
+  return candidates.map(route => {
+    const meta = modelMeta(route.model)
+    const specialtyFit = fit(taskType, meta)
+    // For bounded output, even a strong-only catalog is usable at its lowest
+    // advertised effort. For costly rework prioritize strength, then specialty.
+    const score = costTier === 'trivial' ? ({ light: 3, mid: 2, strong: 1 })[meta.strength]
+      : costTier === 'complex' ? ({ strong: 10, mid: 5, light: 0 })[meta.strength] + specialtyFit
+      : specialtyFit
+    return { route, score }
+  })
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score)
     .map(({ route }) => route)

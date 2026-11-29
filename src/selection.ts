@@ -73,10 +73,16 @@ export function tierOf(meta: ModelMeta): SelectionTier {
   return 'medium'
 }
 
+/** Preferences order registered providers; they never form an allowlist. */
+export function orderedProviders(live: readonly string[], preference: readonly string[]): string[] {
+  const registered = new Set(live)
+  return [...new Set([...preference, ...live])].filter(id => registered.has(id))
+}
+
 /** Provider rank map: listed providers first in order, unlisted after. */
 function providerRank(providers: readonly string[], order: readonly string[]): Map<string, number> {
   const rank = new Map<string, number>()
-  const merged = [...order, ...providers]
+  const merged = orderedProviders(providers, order)
   merged.forEach((id, index) => {
     if (!rank.has(id)) rank.set(id, index)
   })

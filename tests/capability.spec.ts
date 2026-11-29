@@ -91,7 +91,23 @@ describe('effortForTier', () => {
     expect(effortForTier(rec, 'complex')).toBe('high')  // round(1)=1
   })
 
-  it('a single effort is always chosen', () => {
+  it.each([
+    [['off', 'low', 'medium', 'high', 'xhigh', 'max'], 'high', 'max'],
+    [['low', 'medium', 'xhigh', 'max'], 'medium', 'max'],
+    [['low', 'medium', 'xhigh'], 'medium', 'medium'],
+    [['xhigh', 'max'], undefined, 'max'],
+    [['max'], undefined, 'max'],
+  ] as const)('caps automatic selection within %j', (ids, capped, exceptional) => {
+    const record = { efforts: [...ids], dynamicEffort: false, checkedAt: 0 }
+    for (const tier of ['trivial', 'light', 'standard', 'complex'] as const) {
+      expect(['xhigh', 'max']).not.toContain(effortForTier(record, tier))
+    }
+    expect(effortForTier(record, 'complex')).toBe(capped)
+    expect(effortForTier(record, 'complex', true)).toBe(exceptional)
+    expect(effortTag(record).efforts).toEqual(ids)
+  })
+
+  it('a single ordinary effort is always chosen', () => {
     const rec = { efforts: ['only'], dynamicEffort: false, checkedAt: 0 }
     expect(effortForTier(rec, 'trivial')).toBe('only')
     expect(effortForTier(rec, 'complex')).toBe('only')

@@ -912,6 +912,60 @@ describe('shared task selection', () => {
     return JSON.parse(text(result))
   }
 
+  it.each([
+    [false, 'fixture-orbit-pro', 'off'],
+    [true, 'fixture-reed-lite', 'off'],
+  ] as const)('cost-aware recommendation matches activation with lightweight route authorized=%s', async (allowLight, model, effort) => {
+    const home = mkdtempSync(join(tmpdir(), 'cost-route-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      const strong = { provider: 'main', model: 'fixture-orbit-pro' }
+      const lightweight = { provider: 'cheap', model: 'fixture-reed-lite' }
+      const { ctx, provider } = await setup({}, {
+        routes: [route('main', [strong.model]), route('cheap', ['blocked-flash', lightweight.model])],
+        policy: allowLight ? [strong, lightweight] : [strong],
+      })
+      const agent = fakeAgentWithSession(strong)
+      Object.assign(ctx.get('llm')!, { resolveModelInfo: async () => ({ reasoning: {
+        efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id })),
+      } }) })
+      const prompt = '请把「今天验证子智能体路由是否生效」概括成四个字。仅回复四个字，不调用工具。'
+      const chosen = allowLight ? lightweight : strong
+      const rec = await recommendTask(ctx, { task: prompt, n: 1 }, agent)
+      expect(rec.recommended).toMatchObject({ ...chosen, model, effort })
+      const delegated = await callTool(ctx, 'subagent_model', { model: 'auto', description: '验证路由', prompt, max_tokens: 12 }, agent)
+      expect(text(delegated)).toContain('tier=trivial')
+      expect(text(delegated)).toContain('taskType=retrieval effort=off')
+      expect(provider.activations[0]?.agentOptions).toMatchObject({ ...chosen, reasoningEffort: effort, maxTokens: 12 })
+
+      for (const [work, expected] of [
+        ['实现不可逆的迁移步骤，返工成本很高。', 'high'],
+        ['证明极难的并发交错协议在任意调度下均安全。', 'max'],
+      ]) {
+        expect((await recommendTask(ctx, { task: work, n: 1 }, agent)).recommended).toMatchObject({ ...strong, effort: expected })
+        const result = await callTool(ctx, 'subagent_model', { model: 'auto', description: '极难的形式化验证', prompt: work, max_tokens: 42 }, agent)
+        expect(text(result)).toContain('effort=' + expected)
+        expect(provider.activations.at(-1)?.agentOptions).toMatchObject({ ...strong, reasoningEffort: expected, maxTokens: 42 })
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['xhigh', 'max'])('retains manually assigned premium effort %s on ordinary work', async effort => {
+    const id = 'manual-' + effort
+    const { ctx, provider } = await setup({ taskAssignments: { coding: [{ model: id, effort }] } }, {
+      routes: [route('manual', [id])],
+    })
+    Object.assign(ctx.get('llm')!, { resolveModelInfo: async () => ({ reasoning: {
+      efforts: ['low', 'xhigh', 'max'].map(id => ({ id, name: id })),
+    } }) })
+    expect((await recommendTask(ctx)).recommended).toMatchObject({ model: id, effort })
+    await callTool(ctx, 'subagent_model', { model: 'auto', prompt: task, description: 'parser' }, fakeAgent)
+    expect(provider.activations[0]?.agentOptions).toMatchObject({ model: id, reasoningEffort: effort })
+  })
+
   it('scans beyond the shortlist in assignment order and agrees on the advertised effort', async () => {
     const home = mkdtempSync(join(tmpdir(), 'assignment-test-'))
     vi.stubEnv('DSH_HOME', home)
@@ -1161,7 +1215,7 @@ describe('dsh-subagent-router auto selection (model "auto")', () => {
     expect(text(result)).toContain('subagent run failed')
   })
 
-  it('anchors to the parent model for trivial tasks on the parent route', async () => {
+  it('prefers available flash over a strong default anchor for trivial tasks', async () => {
     const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
     const result = await callTool(ctx, 'subagent_model', {
       description: 'say hi',
@@ -1169,9 +1223,18 @@ describe('dsh-subagent-router auto selection (model "auto")', () => {
       model: 'auto',
     }, fakeAgentOnPro)
     expect(result.isError).toBe(false)
-    expect(provider.starts[0]!.agentOptions).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
-    expect(text(result)).toContain('[auto] provider=deepseek-official model=deepseek-v4-pro tier=trivial anchored')
-    expect(text(result)).toContain("defaulted to the parent's own model")
+    expect(provider.starts[0]!.agentOptions).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+    expect(text(result)).toContain('[auto] provider=deepseek-official model=deepseek-v4-flash tier=trivial')
+    expect(text(result)).toContain('policy=cost-aware')
+  })
+
+  it('keeps the default anchor for an ordinary standard-tier task', async () => {
+    const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
+    const result = await callTool(ctx, 'subagent_model', {
+      description: '普通工作', prompt: '修改这个表格', model: 'auto',
+    }, fakeAgentOnPro)
+    expect(text(result)).toContain('tier=standard anchored')
+    expect(provider.activations[0]?.agentOptions).toMatchObject({ model: 'deepseek-v4-pro' })
   })
 
   it('upgrades from a weak parent model when the task is heavy', async () => {
@@ -1198,8 +1261,8 @@ describe('dsh-subagent-router auto selection (model "auto")', () => {
     expect(text(result)).toContain('anchored')
   })
 
-  it('does not downgrade when escalating from an anchored strong parent model', async () => {
-    const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
+  it('does not downgrade an explicitly anchored strong model on failure', async () => {
+    const { ctx, provider } = await setup({ autoTierPolicy: { trivial: 'anchor' } }, { routes: AUTO_ROUTES })
     provider.failFirstCount = 1
     const result = await callTool(ctx, 'subagent_model', {
       description: 'say hi',
@@ -1455,6 +1518,28 @@ describe('dsh-subagent-router health-aware auto routing', () => {
     expect(models).toEqual(['deepseek-v4-flash', 'deepseek-v4-std', 'deepseek-v4-pro'])
     expect(text(result)).toContain('escalated from deepseek-v4-std')
     expect(text(result)).toContain('model=deepseek-v4-pro')
+  })
+
+  it('maps escalation effort to each retry tier without crossing the new model cap', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'escalation-effort-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      const { ctx, provider } = await setup({ autoEscalationTiers: 2 }, { routes: MULTI_ROUTES })
+      Object.assign(ctx.get('llm')!, { resolveModelInfo: async (_provider: string, model: string) => ({ reasoning: {
+        efforts: (model.endsWith('-pro') ? ['off', 'medium', 'xhigh', 'max'] : ['off', 'low', 'medium', 'high', 'max']).map(id => ({ id, name: id })),
+      } }) })
+      provider.failFirstCount = 2
+      const result = await callTool(ctx, 'subagent_model', { description: 'say hi', prompt: 'hi', model: 'auto', max_tokens: 19 }, fakeAgentWithRoute)
+      expect(text(result)).toContain('tier=standard effort=medium')
+      expect(provider.activations.map(a => a.agentOptions)).toMatchObject([
+        { model: 'deepseek-v4-flash', reasoningEffort: 'off', maxTokens: 19 },
+        { model: 'deepseek-v4-std', reasoningEffort: 'low', maxTokens: 19 },
+        { model: 'deepseek-v4-pro', reasoningEffort: 'medium', maxTokens: 19 },
+      ])
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('stops climbing when an escalated attempt hits a terminal failure', async () => {

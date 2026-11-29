@@ -39,10 +39,10 @@ export interface ModelMeta {
 }
 
 /** Naming signals for a strong / reasoning model. */
-const STRONG = /\b(pro|max|reason|think|ultra|code|turbo|large|deep)\b/i
+export const STRONG_MODEL = /\b(pro|max|reason|think|ultra|code|turbo|large|deep|opus|astra)\b/i
 
 /** Naming signals for a cheap / fast model. */
-const LIGHT = /\b(flash|mini|lite|fast|small|quick|nano|light)\b/i
+export const LIGHT_MODEL = /\b(flash|mini|lite|fast|small|quick|nano|light|sol)\b/i
 
 /** Reasoning-heavy signals — slow even when also strong. */
 const REASONING = /\b(reason|think|o1|o3|r1)\b/i
@@ -72,8 +72,8 @@ const CONTEXT_WINDOW: Readonly<Record<string, string>> = {
 
 /** Derive the structured metadata for one model id (never throws). */
 export function modelMeta(id: string): ModelMeta {
-  const strong = STRONG.test(id)
-  const light = LIGHT.test(id)
+  const strong = STRONG_MODEL.test(id)
+  const light = LIGHT_MODEL.test(id)
   const reasoning = REASONING.test(id)
 
   const strength: StrengthTier = strong ? 'strong' : light ? 'light' : 'mid'

@@ -27,11 +27,11 @@ import type { ModelRoute, RouteScope } from './authorization.ts'
 import { classifyFailure, failureLabel, sanitizeFailureDetail, extractFailureEvidence, extractFailureEvidenceFromResult } from './failure.ts'
 import type { FailureClass } from './failure.ts'
 import { RouteHealthStore } from './health.ts'
-import { modelMeta } from './meta.ts'
+import { modelMeta, LIGHT_MODEL, STRONG_MODEL } from './meta.ts'
 import { recommend, LruCache, RECOMMEND_CACHE_CAPACITY, ScopeStore, DEFAULT_RECOMMEND_COUNT, MAX_RECOMMEND_COUNT } from './recommend.ts'
-import { detectTaskType, taskTier, type TaskType, type AssignmentCandidate } from './assignments.ts'
+import { taskProfile, taskTier, type TaskType, type AssignmentCandidate } from './assignments.ts'
 import { taskTags, rankInferredRoutes } from './task-tags.ts'
-import { tierOf } from './selection.ts'
+import { orderedProviders, tierOf } from './selection.ts'
 import type { RecommendationCore } from './recommend.ts'
 import { CapabilityStore, catalogFingerprint } from './store.ts'
 import { resolveCapability, effortForTier, effortTag } from './capability.ts'
@@ -128,6 +128,7 @@ type AutoDecision = {
 /** A resolved auto selection plus its escalation ladder (one step per tier). */
 type AutoSelection = {
   readonly decision: AutoDecision
+  readonly allowMax: boolean
   readonly selectTask: TaskSelector
   /** Ordered stronger models to try after a failed foreground run, one per tier. */
   readonly escalationPath: Array<{ readonly id: string; readonly tier: AutoTier; readonly reason: string }>
@@ -196,12 +197,6 @@ const COMPLEX_MARKERS = [
   /\b(JSON|schema|structured|matrix|architecture|algorithm)\b/i,
   /\b(analy[sz]e|architect|design|optimize|debug|refactor|synthesi[sz]e|evaluate|investigate|research|derive|proof|implement|migrate|complex)\b/i,
 ]
-
-/** Model-id signals for a strong / reasoning model. */
-const STRONG_MODEL = /\b(pro|max|reason|think|ultra|code|turbo|large|deep)\b/i
-
-/** Model-id signals for a cheap / fast model. */
-const LIGHT_MODEL = /\b(flash|mini|lite|fast|small|quick|nano|light)\b/i
 
 /**
  * 任务动词 → 复杂度档位字典。
@@ -375,11 +370,7 @@ async function pickFromOrderedAcrossProviders(
   scope: RouteScope,
   skip?: string,
 ): Promise<{ model: string; provider: string } | undefined> {
-  const order = [
-    ...(config.autoProviderOrder ?? []),
-    ...routes.map(route => route.id),
-  ]
-  const deduped = order.filter((id, index) => order.indexOf(id) === index)
+  const deduped = orderedProviders(routes.map(route => route.id), config.autoProviderOrder)
   for (const providerId of deduped) {
     if (providerId === skip || !health.isHealthy(providerId)) continue
     // A provider that hosts no authorized model cannot win a cross-provider
@@ -405,17 +396,17 @@ type TaskSelector = (limit: number, excludeProvider?: string) => Promise<TaskPic
  * with an explicit effort is a single requirement, not an invitation to downgrade. */
 function taskSelector(
   ctx: Context, config: ResolvedModelPickerConfig, scope: RouteScope, health: RouteHealthStore,
-  store: CapabilityStore, signal: AbortSignal, text: string, provider: string | undefined, legacyTier: AutoTier,
+  store: CapabilityStore, signal: AbortSignal, profile: ReturnType<typeof taskProfile>, provider: string | undefined, legacyTier: AutoTier,
 ): TaskSelector {
-  const taskType = detectTaskType(text)
+  const taskType = profile.type
   return async (limit, excludeProvider) => {
     const llm = ctx.get('llm')
     if (!taskType || !llm) return []
     const configured = config.taskAssignments?.[taskType]
     if (!configured?.length && (config.autoTierPicks?.[legacyTier]?.length || config.autoTierPolicy?.[legacyTier])) return []
     const live = llm.listProviders().map(route => String(route.id))
-    const providers = [...new Set([...(config.autoProviderOrder ?? []), ...live])].filter(id =>
-      live.includes(id) && id !== excludeProvider && (provider === undefined || id === provider)
+    const providers = orderedProviders(live, config.autoProviderOrder).filter(id =>
+      id !== excludeProvider && (provider === undefined || id === provider)
       && health.isHealthy(id) && isProviderAllowed(scope, id))
     const catalogs = new Map<string, Set<string>>()
     const catalog = async (id: string): Promise<Set<string>> => {
@@ -434,7 +425,7 @@ function taskSelector(
     else {
       const all: ModelRoute[] = []
       for (const id of providers) for (const model of await catalog(id)) all.push({ provider: id, model })
-      candidates = rankInferredRoutes(taskType, all)
+      candidates = rankInferredRoutes(taskType, all, profile.costTier)
     }
     const picks: TaskPick[] = []
     for (const candidate of candidates) {
@@ -447,8 +438,8 @@ function taskSelector(
         const record = await resolveCapability(llm, store, id, candidate.model, Date.now, signal)
         signal.throwIfAborted()
         if (candidate.effort !== undefined && !record?.efforts.includes(candidate.effort)) continue
-        const tier = taskTier(taskType)
-        const effort = candidate.effort ?? effortForTier(record, tier)
+        const tier = profile.costTier ?? taskTier(taskType)
+        const effort = candidate.effort ?? effortForTier(record, tier, profile.allowMax)
         picks.push({ provider: id, model: candidate.model, taskType, tier, source,
           reason: `${source} route for ${taskType}: ${id}/${candidate.model}`, ...(effort === undefined ? {} : { effort }) })
         if (picks.length === limit) return picks
@@ -541,8 +532,7 @@ async function resolveAutoSelection(
   const allowedRouteIds = new Set(routes.filter(route => isProviderAllowed(scope, route.id)).map(route => route.id))
 
   // ---- provider resolution ----
-  // Priority: explicit `provider` arg > parent route > configured provider
-  // order (first healthy, in-catalog) > registry order (first healthy).
+  // Explicit provider and anchor mode override the configured preference.
   // Unhealthy routes are skipped everywhere: a dead anchor must not win.
   const explicitProvider = args.provider
   if (explicitProvider !== undefined && !routeIds.has(explicitProvider)) {
@@ -551,16 +541,17 @@ async function resolveAutoSelection(
       `${toolName}: model "auto": unknown provider "${explicitProvider}" — registered provider routes: ${known || '(none)'}`,
     )
   }
-  const tier = classifyTier(args.description, args.prompt)
+  const profile = taskProfile(args.prompt)
+  const tier = profile.costTier ?? classifyTier(args.description, args.prompt)
   if (explicitProvider !== undefined && !isProviderAllowed(scope, explicitProvider)) {
     throw new Error(`${toolName}: provider "${explicitProvider}" is not authorized for this Session — allowed: ${allowedSummary(scope)}`)
   }
   const selectTask = taskSelector(ctx, config, scope, health, store, signal,
-    `${args.description}\n${args.prompt}`, explicitProvider, tier)
+    profile, explicitProvider, tier)
   const [taskPick] = await selectTask(1)
   if (taskPick) {
     const { source: _source, ...decision } = taskPick
-    return { decision, selectTask, escalationPath: [] }
+    return { decision, selectTask, allowMax: !!profile.allowMax, escalationPath: [] }
   }
   // The anchor is the parent's own model, valid only on the parent's own
   // provider — an explicit `provider` argument switches groups, so the
@@ -569,122 +560,47 @@ async function resolveAutoSelection(
     ? parentModel
     : undefined
 
-  // Resolve the working provider (possibly rerouted away from an unhealthy
-  // anchor). `explicit` overrides the parent's route; otherwise the parent's
-  // route is the anchor group, falling back to config order / registry order.
-  let effectiveProvider: string
+  // Within the authorized directory: an explicit provider (or explicit
+  // anchor mode) wins; otherwise a saved preference precedes the parent.
+  const preference = config.autoProviderOrder
+  if (!explicitProvider && !parentProvider && !preference.length) {
+    throw new Error(toolName + ': model "auto" needs a provider route — pass "provider" explicitly')
+  }
+  const pinned = explicitProvider ?? (config.autoTierPolicy?.[tier] === 'anchor' || !preference.length ? parentProvider : undefined)
+  const order = orderedProviders(routes.map(route => route.id), [...(pinned ? [pinned] : []), ...preference])
+    .filter(id => allowedRouteIds.has(id) && health.isHealthy(id))
+  if (!order.length) {
+    throw new Error(toolName + ': model "auto": no healthy registered provider is available or the route is not authorized for this Session — allowed: ' + allowedSummary(scope))
+  }
+  let effectiveProvider = order[0]!
+  let models: Array<{ id: string; name: string }> = []
   let reroute: { from: string; reason: string } | undefined
-
-  const pickFirstHealthy = (ids: readonly string[]): string | undefined =>
-    ids.find(id => routeIds.has(id) && allowedRouteIds.has(id) && health.isHealthy(id))
-
-  /** One-line reason for a route being unhealthy, for the reroute audit note. */
-  const unhealthyReason = (provider: string): string =>
-    `route unhealthy (${failureLabel(health.health(provider).failingClass ?? 'other')})`
-
-  /** One-line reason for a route being unauthorized, for the reroute audit note. */
-  const notAllowedReason = (scopeOfCall: RouteScope): string =>
-    `route not authorized for this Session (allowed: ${allowedSummary(scopeOfCall)})`
-
-  if (explicitProvider !== undefined) {
-    if (!health.isHealthy(explicitProvider)) {
-      // Explicit provider is unhealthy — reroute to the next healthy option.
-      const alternative = pickFirstHealthy([
-        ...(config.autoProviderOrder ?? []),
-        ...routes.map(route => route.id).filter(id => id !== explicitProvider),
-      ])
-      if (alternative !== undefined) {
-        effectiveProvider = alternative
-        reroute = { from: explicitProvider, reason: unhealthyReason(explicitProvider) }
-      } else {
-        effectiveProvider = explicitProvider
+  let firstCatalogError: unknown
+  for (const id of order) {
+    signal.throwIfAborted()
+    try {
+      const listed = filterAllowedModels(scope, id, await llm.listModels(id))
+      if (listed.length || (id === parentProvider && parentModel && isRouteAllowed(scope, { provider: id, model: parentModel }))) {
+        effectiveProvider = id
+        models = listed
+        break
       }
-    } else {
-      effectiveProvider = explicitProvider
+    } catch (cause) {
+      signal.throwIfAborted()
+      firstCatalogError ??= cause
     }
-  } else {
-    // No explicit provider: the parent route, else the configured order, else
-    // the registry — always restricted to the providers this Session allows.
-    const parentAllowed = parentProvider !== undefined && allowedRouteIds.has(parentProvider)
-    if (parentProvider !== undefined && routeIds.has(parentProvider) && parentAllowed
-      && health.isHealthy(parentProvider)) {
-      effectiveProvider = parentProvider
-    } else {
-      const configuredOrder = config.autoProviderOrder ?? []
-      if (configuredOrder.length > 0) {
-        // The user expressed a provider priority — use its first healthy and
-        // authorized option.
-        const deduped = configuredOrder.filter((id, index) => configuredOrder.indexOf(id) === index)
-        const chosen = pickFirstHealthy(deduped)
-        if (chosen !== undefined) {
-          effectiveProvider = chosen
-          if (parentProvider !== undefined && parentProvider !== chosen) {
-            reroute = {
-              from: parentProvider,
-              reason: parentAllowed
-                ? `${unhealthyReason(parentProvider)} or not preferred`
-                : notAllowedReason(scope),
-            }
-          }
-        } else {
-          // Configured order has no healthy authorized route — fall back to the
-          // parent route (or the first registered authorized one) so the
-          // provider itself surfaces the error.
-          const fallbackProvider = parentProvider !== undefined && routeIds.has(parentProvider)
-            ? parentProvider
-            : deduped.find(id => routeIds.has(id))
-              ?? routes.find(route => allowedRouteIds.has(route.id))?.id
-          if (fallbackProvider === undefined) {
-            throw new Error(
-              `${toolName}: model "auto" needs a provider route — pass "provider" explicitly, or call from an agent `
-              + 'whose options name one (parent.options.provider)',
-            )
-          }
-          effectiveProvider = fallbackProvider
-        }
-      } else {
-        // No configured order and no parent route — the caller must say which
-        // provider to use (matches the historical contract).
-        if (parentProvider === undefined) {
-          throw new Error(
-            `${toolName}: model "auto" needs a provider route — pass "provider" explicitly, or call from an agent `
-            + 'whose options name one (parent.options.provider)',
-          )
-        }
-        // Parent route exists but is unauthorized, unhealthy, or unknown: fall
-        // back to the first registered healthy authorized route, otherwise keep
-        // the parent route so the resulting error names what the caller asked
-        // for.
-        const fallback = routes.map(route => route.id)
-          .find(id => allowedRouteIds.has(id) && health.isHealthy(id))
-        if (fallback !== undefined) {
-          effectiveProvider = fallback
-          reroute = {
-            from: parentProvider,
-            reason: parentAllowed ? unhealthyReason(parentProvider) : notAllowedReason(scope),
-          }
-        } else {
-          effectiveProvider = parentProvider
-        }
-      }
-    }
+    // A healthy explicit provider is binding; don't disguise a bad id/catalog
+    // as a successful selection on a different provider.
+    if (id === explicitProvider) break
   }
-
-  // ---- model selection across the effective provider ----
-  if (!isProviderAllowed(scope, effectiveProvider)) {
-    // Every authorized provider was unregistered or unhealthy, so the resolved
-    // provider cannot be delegated to. Name the authorization hole rather than
-    // blaming an empty catalog.
-    throw new Error(
-      `${toolName}: model "auto": provider "${effectiveProvider}" is not authorized for this Session`
-      + ` — allowed: ${allowedSummary(scope)}`,
-    )
+  if (!models.length && firstCatalogError !== undefined && effectiveProvider === order[0]) {
+    throw new Error(toolName + ': model "auto" could not list models for provider "' + effectiveProvider + '": ' + sanitizeFailureDetail(firstCatalogError))
   }
-  let models: Array<{ id: string; name: string }>
-  try {
-    models = filterAllowedModels(scope, effectiveProvider, await llm.listModels(effectiveProvider))
-  } catch (cause) {
-    throw new Error(`${toolName}: model "auto" could not list models for provider "${effectiveProvider}": ${String(cause)}`)
+  const from = explicitProvider ?? parentProvider
+  if (from && from !== effectiveProvider) {
+    reroute = { from, reason: !allowedRouteIds.has(from) ? 'route not authorized or unregistered for this Session'
+      : !health.isHealthy(from) ? 'route unhealthy (' + failureLabel(health.health(from).failingClass ?? 'other') + ')'
+        : 'provider preference or catalog availability' }
   }
 
   // Model-level anchor: the parent model id may exist on the effective
@@ -764,10 +680,16 @@ async function resolveAutoSelection(
     }
   }
   if (pick === undefined) {
-    // Layer 3: built-in heuristic (anchor first, then tier pick), preserving
-    // the historical behavior.
+    // Only a positive lightweight signal can displace an existing anchor for
+    // easy work. Keep an equally light anchor and honor explicit modes above.
     policyUsed = 'heuristic'
-    if (effectiveAnchor !== undefined && (tier !== 'complex' || effectiveAnchorScore! >= 1)) {
+    const cheap = (tier === 'trivial' || tier === 'light')
+      ? models.find(model => modelMeta(model.id).strength === 'light') : undefined
+    const anchor = effectiveAnchor ?? (modelOnProvider ? anchorCandidate : undefined)
+    if (cheap && anchor && modelMeta(anchor).strength !== 'light') {
+      pick = { id: cheap.id, score: modelScore(cheap.id) }
+      policyUsed = 'cost-aware'
+    } else if (effectiveAnchor !== undefined && (tier !== 'complex' || effectiveAnchorScore! >= 1)) {
       pick = { id: effectiveAnchor, score: effectiveAnchorScore! }
       anchored = true
     } else if (modelOnProvider && (tier !== 'complex' || modelScore(anchorCandidate!) >= 1)) {
@@ -787,11 +709,11 @@ async function resolveAutoSelection(
 
   const rerouteNote = reroute === undefined
     ? ''
-    : `; rerouted from "${reroute.from}" because its route is unhealthy (${reroute.reason})`
+    : `; rerouted from "${reroute.from}" (${reroute.reason})`
   const reason = anchored
     ? `auto policy: task classified "${tier}" (${tierNote(tier)}); policy=${policyUsed}; defaulted to the parent's own model "${pick.id}" on provider "${effectiveProvider}"${rerouteNote}`
     : effectiveAnchor !== undefined
-      ? `auto policy: task classified "${tier}" (${tierNote(tier)}); policy=${policyUsed}; upgraded from the parent's model "${effectiveAnchor}" to "${pick.id}" on provider "${effectiveProvider}"${rerouteNote}`
+      ? `auto policy: task classified "${tier}" (${tierNote(tier)}); policy=${policyUsed}; ${policyUsed === 'cost-aware' ? 'preferred a lightweight route over' : 'upgraded from'} the parent's model "${effectiveAnchor}" to "${pick.id}" on provider "${effectiveProvider}"${rerouteNote}`
       : reroute !== undefined
         ? `auto policy: task classified "${tier}" (${tierNote(tier)}); policy=${policyUsed}; rerouted from "${reroute.from}" (${reroute.reason}) to "${pick.id}" on provider "${effectiveProvider}"`
         : `auto policy: task classified "${tier}" (${tierNote(tier)}); policy=${policyUsed}; picked "${pick.id}" from provider "${effectiveProvider}"`
@@ -834,7 +756,7 @@ async function resolveAutoSelection(
     }
   }
   const escalationPath = ladder
-  return { decision, escalationPath, selectTask }
+  return { decision, escalationPath, selectTask, allowMax: !!profile.allowMax }
 }
 
 /** Collect and release one foreground run without letting disposal replace an independent result failure. */
@@ -921,7 +843,7 @@ function resolveDelegationRun(
 async function rerouteToHealthy(
   ctx: Context,
   config: ResolvedModelPickerConfig,
-  start: (agentOptions: Record<string, unknown>) => Promise<ForegroundChild>,
+  start: (agentOptions: Record<string, unknown>, tier?: AutoTier) => Promise<ForegroundChild>,
   autoSelection: AutoSelection,
   signal: AbortSignal,
   health: RouteHealthStore,
@@ -939,22 +861,24 @@ async function rerouteToHealthy(
   // authorizes (provider, model) pairs, so a health-only candidate may still
   // be unusable for this delegation.
   const [assigned] = await autoSelection.selectTask(1, failedProvider)
-  const candidate = assigned ? { id: assigned.provider } : routes.find(route => route.id !== failedProvider
-    && health.isHealthy(route.id)
-    && isProviderAllowed(scope, route.id))
-  if (candidate === undefined) {
-    // No healthy authorized alternative — the caller reports the original failure.
-    return undefined
-  }
+  let candidate = assigned ? { id: assigned.provider } : undefined
   let models: Array<{ id: string; name: string }> = []
-  try {
-    if (!assigned) models = filterAllowedModels(scope, candidate.id, await llm.listModels(candidate.id))
-  } catch (cause) {
-    throw new Error(
-      `subagent reroute could not list models for provider "${candidate.id}": ${sanitizeFailureDetail(cause)}`,
-      { cause },
-    )
+  let retryCatalogError: unknown
+  if (!assigned) {
+    for (const id of orderedProviders(routes.map(route => route.id), config.autoProviderOrder)) {
+      if (id === failedProvider || !health.isHealthy(id) || !isProviderAllowed(scope, id)) continue
+      signal.throwIfAborted()
+      try { models = filterAllowedModels(scope, id, await llm.listModels(id)) }
+      catch (cause) { signal.throwIfAborted(); retryCatalogError ??= cause; continue }
+      if (!models.length) continue
+      candidate = { id }
+      break
+    }
   }
+  if (!candidate && retryCatalogError !== undefined) {
+    throw new Error('subagent reroute could not list models: ' + sanitizeFailureDetail(retryCatalogError), { cause: retryCatalogError })
+  }
+  if (!candidate) return undefined
   // Honor the user's routing config on the rerouted provider: explicit
   // per-tier picks first, then the per-tier policy mode, else the tier pick.
   const tier = assigned?.tier ?? autoSelection.decision.tier
@@ -1042,7 +966,7 @@ function buildFailureAggregate(
 async function runForegroundWithRecovery(
   ctx: Context,
   config: ResolvedModelPickerConfig,
-  start: (agentOptions: Record<string, unknown>) => Promise<ForegroundChild>,
+  start: (agentOptions: Record<string, unknown>, tier?: AutoTier) => Promise<ForegroundChild>,
   autoSelection: AutoSelection | undefined,
   initialAgentOptions: Record<string, unknown>,
   signal: AbortSignal,
@@ -1124,7 +1048,7 @@ async function runForegroundWithRecovery(
         const options: Record<string, unknown> = { ...initialAgentOptions, model: step.id }
         try {
           await preflightRoute(ctx, { provider: currentDecision.provider, model: step.id }, signal, fixedConfig.toolName)
-          const retry = await start(options)
+          const retry = await start(options, step.tier)
           const settled = await settleForegroundRun(retry, health, currentDecision.provider)
           return {
             ...settled,
@@ -1391,7 +1315,6 @@ export function registerModelPickerTools(
       }
 
       const request = {
-        label: args.description,
         prompt: [{ type: 'text', text: args.prompt }] as ContentBlock[],
         parent,
         agentOptions,
@@ -1407,7 +1330,7 @@ export function registerModelPickerTools(
       // key: forcing one on it would pin a self-adjusting model, and the host
       // drops an inherited effort on a provider/model change anyway, so the
       // key must be explicit per dispatch or absent.
-      const withEffort = async (options: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const withEffort = async (options: Record<string, unknown>, tier?: AutoTier): Promise<Record<string, unknown>> => {
         const merged: Record<string, unknown> = { ...request.agentOptions, ...options }
         if (autoSelection === undefined) return merged
         const prov = typeof merged.provider === 'string' ? merged.provider : ''
@@ -1425,21 +1348,37 @@ export function registerModelPickerTools(
           return merged
         }
         const record = await resolveCapability(llm, capabilityStore, prov, mdl, Date.now, exec.signal)
-        const effort = effortForTier(record, autoSelection.decision.tier)
+        const effort = effortForTier(record, tier ?? autoSelection.decision.tier, autoSelection.allowMax)
         if (effort !== undefined) merged.reasoningEffort = ReasoningEffortId(effort)
         else delete merged.reasoningEffort
         return merged
       }
 
-      const activation = async (options: Record<string, unknown>): Promise<SubagentActivation> =>
-        ctx.subagents.startActivation({
+      let dispatchedEffort: string | undefined
+      const audited = (decision: AutoDecision) => {
+        const { effort: _planned, ...rest } = decision
+        return dispatchedEffort === undefined ? rest : { ...rest, effort: dispatchedEffort }
+      }
+      const activation = async (options: Record<string, unknown>, delivery: 'caller' | 'parent', tier?: AutoTier): Promise<SubagentActivation> => {
+        const dispatched = await withEffort(options, tier)
+        dispatchedEffort = typeof dispatched.reasoningEffort === 'string' ? dispatched.reasoningEffort : undefined
+        // The sidebar reads the durable activation label. Match the host's
+        // inheritance: the latest request owns the route, and changing either
+        // half clears inherited effort. Never write display defaults to options.
+        const inherited = parent.session?.requestHeader?.()?.config ?? parent.options
+        const model = dispatched.model ?? inherited?.model
+        const sameRoute = model === inherited?.model
+          && (dispatched.provider ?? inherited?.provider) === inherited?.provider
+        const effort = dispatched.reasoningEffort ?? (sameRoute ? inherited?.reasoningEffort : undefined)
+        return ctx.subagents.startActivation({
           ...request,
           provider: fixedConfig.subagentProvider,
-          label: args.description,
-          agentOptions: await withEffort(options),
+          label: `${args.description}（${model ?? '默认模型'} · ${effort ?? '默认'}）`,
+          agentOptions: dispatched,
           signal: exec.signal,
-          delivery: 'caller',
+          delivery,
         })
+      }
 
       // Re-check the resolved route right before the child exists, then confirm
       // the adapter still resolves it (a provider may have gone away between
@@ -1467,14 +1406,7 @@ export function registerModelPickerTools(
         // `delivery: 'parent'` returns as soon as the child is cataloged: the
         // child owns its own turns from there, and the runtime notifies the
         // parent when the run settles. The name is what `send_message` needs.
-        const started = await ctx.subagents.startActivation({
-          ...request,
-          provider: fixedConfig.subagentProvider,
-          label: args.description,
-          agentOptions: await withEffort({}),
-          signal: exec.signal,
-          delivery: 'parent',
-        })
+        const started = await activation({}, 'parent')
         // Persist any capability record resolved during this dispatch so the
         // next session reuses it instead of paying for another resolve.
         capabilityStore.flush()
@@ -1482,7 +1414,7 @@ export function registerModelPickerTools(
           kind: 'continuable',
           subagentId: String(started.childId),
           name: started.name,
-          ...auto !== undefined ? { auto } : {},
+          ...auto !== undefined ? { auto: audited(auto) } : {},
         }
       }
 
@@ -1490,7 +1422,7 @@ export function registerModelPickerTools(
       const attempt = await runForegroundWithRecovery(
         ctx,
         liveConfig,
-        async (options: Record<string, unknown>) => foregroundChild(await activation(options)),
+        (options, tier) => activation(options, 'caller', tier).then(foregroundChild),
         autoSelection,
         request.agentOptions,
         exec.signal,
@@ -1502,12 +1434,12 @@ export function registerModelPickerTools(
       capabilityStore.flush()
       // The recovery flow may have escalated or rerouted, which updates the
       // audit decision — prefer that over the original decision.
-      const recoveredAuto = attempt.auto
+      const recoveredAuto = attempt.auto ?? auto
       return {
         kind: attempt.kind,
         runId: attempt.runId,
         output: attempt.output,
-        ...recoveredAuto !== undefined ? { auto: recoveredAuto } : auto !== undefined ? { auto } : {},
+        ...recoveredAuto !== undefined ? { auto: audited(recoveredAuto) } : {},
       }
     },
   })))
@@ -1663,8 +1595,9 @@ export function registerModelPickerTools(
         }
       }
       const config = getConfig()
-      const select = taskSelector(ctx, config, scope, health, capabilityStore, exec.signal, args.task,
-        args.provider, classifyTier('', args.task))
+      const profile = taskProfile(args.task)
+      const select = taskSelector(ctx, config, scope, health, capabilityStore, exec.signal, profile,
+        args.provider, profile.costTier ?? classifyTier('', args.task))
       const n = args.n !== undefined && Number.isSafeInteger(args.n) && args.n > 0 ? Math.min(args.n, MAX_RECOMMEND_COUNT) : DEFAULT_RECOMMEND_COUNT
       const selected = await select(n)
       if (selected.length) {
