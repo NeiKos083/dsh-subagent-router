@@ -72,6 +72,11 @@ export function taskProfile(text: string): { type?: TaskType; costTier?: 'trivia
   const allowMax = demandingWork && extreme.test(head) && concrete.test(head) && !denied.test(head)
   const expensiveRework = /(?:返工(?:成本|代价)?(?:很|较|极)?(?:高|大|昂贵)|不可逆|难以回滚|\b(?:irreversible|expensive rework|costly to redo)\b)/i.test(head)
   if (expensiveRework || (type && taskTier(type) === 'complex')) return { type, costTier: 'complex', ...(allowMax && { allowMax: true }) }
+  // Mechanical edits and checklist scans need neither specialist reasoning nor a strong parent.
+  if (!demandingWork) {
+    if (/文档脱敏|文档.{0,12}(?:匿名化|脱敏)|(?:删除|移除|替换).{0,12}(?:个人提供方|机器路径|个人路径)/.test(head)) return { type: 'rewrite', costTier: 'trivial' }
+    if (/按清单.{0,12}(?:扫描|核查|核对)|(?:扫描|检查).{0,20}(?:绝对路径|私有标识)|移除.{0,16}真实配置标识/.test(head)) return { type: 'retrieval', costTier: 'trivial' }
+  }
   const boundedSummary = /(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)(?:概括|总结)|(?:概括|总结|压缩)(?:成|为)?(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)|(?:用|以|仅回复)(?:[一二两三四五六七八九十1-9]个?字|[一1]句话)|\b(?:one|four|[1-9])[- ](?:character|word|sentence)s?\b/i.test(head)
   if ((type === 'rewrite' || type === 'retrieval') && boundedSummary) {
     return { type, costTier: 'trivial' }

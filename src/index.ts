@@ -208,7 +208,7 @@ export function apply(ctx: Context, config: ModelPickerConfig = {}): void {
       order: SUBAGENT_SECTION_ORDER,
       text: context => disposeTools === undefined || ctx.tools.get(fixedConfig.toolName, context.scope) === undefined
         ? ''
-        : `Use ${fixedConfig.toolName} in the background by default. Start independent delegations together in one assistant message and continue useful work while they run. Set \`run_in_background: false\` only when your next action depends on that subagent's result. A background delegation returns the subagent's name as soon as it is cataloged; the runtime then delivers one completion notice with its outcome and any final assistant message, and \`send_message\` to that name starts a later turn in the same child conversation.`,
+        : `Use ${fixedConfig.toolName} in the background by default with model: "auto" for ordinary delegations. Prefer this routed tool over the native subagent tool: native launches bypass model selection and model/effort labels. For simple checklist work consider a local deterministic check before spawning any agent. Start independent delegations together in one assistant message and continue useful work while they run. Set \`run_in_background: false\` only when your next action depends on that subagent's result. A background delegation returns the subagent's name as soon as it is cataloged; the runtime then delivers one completion notice with its outcome and any final assistant message, and \`send_message\` to that name starts a later turn in the same child conversation.`,
     })
   }
 
