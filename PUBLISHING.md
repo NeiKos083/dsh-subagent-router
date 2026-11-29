@@ -1,6 +1,6 @@
 # 发布与版本记录
 
-本项目的公开安装包放在 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases)。v0.7.0 的附件名是 `dsh-subagent-router-0.7.0.tgz`；自动生成的源码压缩包不是插件包。安装见 [中文版](README.md#安装与首次配置) 或 [English](README.en.md#install)。
+本项目的公开安装包放在 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases)。v0.7.1 的附件名是 `dsh-subagent-router-0.7.1.tgz`；自动生成的源码压缩包不是插件包。安装见 [中文版](README.md#安装与首次配置) 或 [English](README.en.md#install)。
 
 ## 发布检查
 
@@ -12,7 +12,7 @@
 
 | 版本 | 主要变化 |
 | --- | --- |
-| 0.7.0 | 按任务分配有序候选模型和可选思考强度，成本路由区分短摘要与高返工成本任务。 |
+| 0.7.1 | 按任务分配有序候选模型和可选思考强度，成本路由区分短摘要与高返工成本任务。 |
 | 0.6.x | 适配宿主设置与派发接口；按会话授权过滤候选路线。 |
 | 0.5.x | 对齐宿主依赖和客户端类型，固定开发依赖版本以保持构建可复现。 |
 | 0.4.x | 迁入独立仓库，改进模型目录与配置面板。 |
