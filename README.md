@@ -6,7 +6,7 @@ DeepSeek Harness 的子代理模型路由插件。主代理可以把四字摘要
 
 ## 安装与首次配置
 
-从本仓库的 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases) 下载所选版本的插件附件（v0.7.0：`dsh-subagent-router-0.7.0.tgz`），不要下载自动生成的源码压缩包。将下列占位符换成目标 profile 名称和下载文件的绝对路径：
+从本仓库的 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases) 下载所选版本的插件附件（v0.7.1：`dsh-subagent-router-0.7.1.tgz`），不要下载自动生成的源码压缩包。将下列占位符换成目标 profile 名称和下载文件的绝对路径：
 
 ```sh
 dsh plugin --profile "<profile>" add "<absolute-path-to-tgz>"

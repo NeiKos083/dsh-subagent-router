@@ -55,7 +55,7 @@ taskAssignments:
 
 ## Install
 
-Download the plugin tarball from this repository’s [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases). For v0.7.0 select `dsh-subagent-router-0.7.0.tgz` under **Assets**, not a source archive. Replace both placeholders with your target profile name and the absolute path to the downloaded file:
+Download the plugin tarball from this repository’s [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases). For v0.7.1 select `dsh-subagent-router-0.7.1.tgz` under **Assets**, not a source archive. Replace both placeholders with your target profile name and the absolute path to the downloaded file:
 
 ```sh
 dsh plugin --profile "<profile>" add "<absolute-path-to-tgz>"
