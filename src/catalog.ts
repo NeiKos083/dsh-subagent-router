@@ -119,7 +119,13 @@ async function handleCatalogRpc(
     try {
       models = await llm.listModels(provider.id)
     } catch { /* a provider that cannot list models still appears with an empty catalog */ }
-    groups.push({ id: provider.id, name: provider.name, models })
+    const enriched = await Promise.all(models.map(async model => {
+      try {
+        const info = await ctx.get('llm')?.resolveModelInfo(provider.id, model.id)
+        return { ...model, efforts: info?.reasoning?.efforts.map(e => String(e.id)) ?? [] }
+      } catch { return model }
+    }))
+    groups.push({ id: provider.id, name: provider.name, models: enriched })
   }
   sendJson(res, 200, { ok: true, result: { groups } })
 }

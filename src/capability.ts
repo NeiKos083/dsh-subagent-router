@@ -60,9 +60,10 @@ export async function resolveCapability(
   model: string,
   now: () => number = () => Date.now(),
   signal?: AbortSignal,
+  refresh = false,
 ): Promise<CapabilityRecord | undefined> {
   const cached = store.get(provider, model)
-  if (cached !== undefined) return cached
+  if (!refresh && cached !== undefined) return cached
   let info: Awaited<ReturnType<CapabilityLlm['resolveModelInfo']>>
   try {
     info = await llm.resolveModelInfo(provider, model, signal)

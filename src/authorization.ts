@@ -42,7 +42,14 @@ export function routeKey(route: ModelRoute): string {
 }
 
 /** The route set one delegation may select from. */
+export function blocked(list: readonly string[] | undefined, provider: string, model?: string, effort?: string): boolean {
+  if (!list?.length) return false
+  const parts = [provider, model, effort]
+  return parts.some((part, i) => part !== undefined && list.includes(JSON.stringify(parts.slice(0, i + 1))))
+}
+
 export interface RouteScope {
+  blacklist?: string[]
   /** False when this harness has no Session policy to enforce. */
   readonly enforced: boolean
   /** `undefined` (while enforced) means "no policy recorded" → parent only. */
@@ -63,6 +70,7 @@ export const OPEN_SCOPE: RouteScope = { enforced: false, routes: undefined, pare
  * range.
  */
 export function scopeSignature(scope: RouteScope): string {
+  if (scope.blacklist?.length) return JSON.stringify([scope.blacklist, scopeSignature({ ...scope, blacklist: [] })])
   if (!scope.enforced) return '*'
   const parent = scope.parent === undefined ? '' : routeKey(scope.parent)
   const routes = scope.routes === undefined
@@ -104,6 +112,7 @@ export function routeScope(ctx: Context, session: Session | undefined, parent: M
 
 /** Whether the provider may host any selected model under `scope`. */
 export function isProviderAllowed(scope: RouteScope, provider: string): boolean {
+  if (blocked(scope.blacklist, provider)) return false
   if (!scope.enforced) return true
   if (scope.routes === undefined) return scope.parent?.provider === provider
   return scope.routes.some(route => route.provider === provider)
@@ -111,6 +120,7 @@ export function isProviderAllowed(scope: RouteScope, provider: string): boolean 
 
 /** Whether the exact (provider, model) pair may be selected under `scope`. */
 export function isRouteAllowed(scope: RouteScope, route: ModelRoute): boolean {
+  if (blocked(scope.blacklist, route.provider, route.model)) return false
   if (!scope.enforced) return true
   if (scope.routes === undefined) {
     return scope.parent !== undefined
@@ -127,7 +137,7 @@ export function filterAllowedModels<T extends { readonly id: string }>(
   provider: string,
   models: readonly T[],
 ): T[] {
-  if (!scope.enforced) return [...models]
+  if (!scope.enforced && !scope.blacklist?.length) return [...models]
   return models.filter(model => isRouteAllowed(scope, { provider, model: model.id }))
 }
 

@@ -48,6 +48,8 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 // below also loaded its `Context.settings` type augmentation — keep a side-effect
 // import so the module's `declare module` is still seen by the type system.
 import '@deepseek-ai/dsh-settings'
+import { syncHost } from './host-sync.ts'
+import { WeightRouter, routingPrompt } from './weight-router.ts'
 import { registerModelPickerTools } from './tools.ts'
 import { TASK_TYPES, type TaskAssignments } from './assignments.ts'
 import { registerCatalogRpc } from './catalog.ts'
@@ -71,6 +73,9 @@ export type AutoTierPolicy = Partial<Record<'trivial' | 'light' | 'standard' | '
 export interface ModelPickerConfig {
   /** After a failed foreground run, retry once on the next auto tier (default true). */
   autoEscalate?: boolean
+  syncHostModels?: boolean
+  blacklist?: string[]
+  weightedRouting?: boolean
   /** Reroute to a healthy provider route when the auto-chosen route fails terminally (quota/auth) (default true). */
   autoReroute?: boolean
   /** Max escalation steps on the same provider after repeated transient failures (default 1 — matches the historical single-step escalation). */
@@ -91,13 +96,14 @@ export const name = 'dsh-subagent-router'
 export const inject = ['tools', 'subagents', 'systemPrompt']
 
 export const defaultConfig = {
+  weightedRouting: true,
   autoEscalate: true,
   autoReroute: true,
   autoEscalationTiers: 1,
   autoProviderOrder: [] as string[],
   taskAssignments: {} as TaskAssignments,
   recommendTimeoutMs: 8000,
-} as const satisfies Required<Pick<ModelPickerConfig, 'autoEscalate' | 'autoReroute' | 'autoEscalationTiers' | 'autoProviderOrder' | 'taskAssignments' | 'recommendTimeoutMs'>>
+} as const satisfies Required<Pick<ModelPickerConfig, 'weightedRouting' | 'autoEscalate' | 'autoReroute' | 'autoEscalationTiers' | 'autoProviderOrder' | 'taskAssignments' | 'recommendTimeoutMs'>>
 
 /** The fully resolved config after defaults: per-tier picks and policy stay optional. */
 export type ResolvedModelPickerConfig =
@@ -125,6 +131,9 @@ export function resolveConfig(config: ModelPickerConfig): ResolvedModelPickerCon
     if (candidates !== undefined) taskAssignments[type] = candidates
   }
   return {
+    syncHostModels: live(config.syncHostModels) ?? false,
+    blacklist: live(config.blacklist) ?? [],
+    weightedRouting: live(config.weightedRouting) ?? defaultConfig.weightedRouting,
     autoEscalate: live(config.autoEscalate) ?? defaultConfig.autoEscalate,
     autoReroute: live(config.autoReroute) ?? defaultConfig.autoReroute,
     autoEscalationTiers: live(config.autoEscalationTiers) ?? defaultConfig.autoEscalationTiers,
@@ -168,6 +177,34 @@ export function apply(ctx: Context, config: ModelPickerConfig = {}): void {
 
   // Mirror provider lifecycle: sibling load order and HMR replacement can
   // change provider availability while this fiber stays active.
+  const weights = new WeightRouter(ctx, getResolved)
+  ctx.inject(['llm'], app => {
+    weights.refresh()
+  })
+  ctx.inject(['llm', 'settings'], app => {
+    if (!app.settings.describe) return
+    // Adapters may register after llm and before the spawn provider mounts.
+    app.effect(() => {
+      let last = ''
+      let changed = true
+      let busy = false
+      const off = app.on('llm/adapters-updated', () => { changed = true })
+      const timer = setInterval(() => {
+        const config = getResolved()
+        const key = JSON.stringify([config.syncHostModels, config.weightedRouting, config.blacklist])
+        if (busy || (!changed && key === last)) return
+        if (changed || !last || config.weightedRouting) weights.refresh()
+        changed = false
+        last = key
+        busy = true
+        void syncHost(app, getResolved).catch(() => {
+          app.logger.warn('Router: host model sync failed; check profile settings and permissions')
+        }).finally(() => { busy = false })
+      }, 2000)
+      timer.unref()
+      return () => { clearInterval(timer); off() }
+    })
+  })
   let disposeTools: (() => void) | undefined
   const mount = (provider: SubagentProvider): void => {
     // Continuable is the fixed background mode; a provider without
@@ -179,7 +216,7 @@ export function apply(ctx: Context, config: ModelPickerConfig = {}): void {
         + 'the fixed `backgroundMode: continuable` (no prepareContinuable capability)',
       )
     }
-    disposeTools = registerModelPickerTools(ctx, getResolved)
+    disposeTools = registerModelPickerTools(ctx, getResolved, weights)
   }
 
   ctx.on('subagent/provider-added', (provider) => {
@@ -208,7 +245,8 @@ export function apply(ctx: Context, config: ModelPickerConfig = {}): void {
       order: SUBAGENT_SECTION_ORDER,
       text: context => disposeTools === undefined || ctx.tools.get(fixedConfig.toolName, context.scope) === undefined
         ? ''
-        : `Use ${fixedConfig.toolName} in the background by default with model: "auto" for ordinary delegations. Prefer this routed tool over the native subagent tool: native launches bypass model selection and model/effort labels. For simple checklist work consider a local deterministic check before spawning any agent. Start independent delegations together in one assistant message and continue useful work while they run. Set \`run_in_background: false\` only when your next action depends on that subagent's result. A background delegation returns the subagent's name as soon as it is cataloged; the runtime then delivers one completion notice with its outcome and any final assistant message, and \`send_message\` to that name starts a later turn in the same child conversation.`,
+        : `Use ${fixedConfig.toolName} in the background by default with model: "auto" for ordinary delegations. Prefer this routed tool over the native subagent tool: native launches bypass model selection and model/effort labels. For simple checklist work consider a local deterministic check before spawning any agent. Start independent delegations together in one assistant message and continue useful work while they run. Set \`run_in_background: false\` only when your next action depends on that subagent's result. A background delegation returns the subagent's name as soon as it is cataloged; the runtime then delivers one completion notice with its outcome and any final assistant message, and \`send_message\` to that name starts a later turn in the same child conversation.`
+          + (getResolved().weightedRouting ? routingPrompt : ''),
     })
   }
 

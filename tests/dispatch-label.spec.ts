@@ -53,7 +53,7 @@ async function dispatch(args: Record<string, unknown>, parentOptions: Record<str
       efforts: (model === flash ? ['low'] : model === standard ? ['high'] : []).map(id => ({ id, name: id })),
     } }),
   } as never)
-  const dispose = registerModelPickerTools(ctx, () => resolveConfig({}))
+  const dispose = registerModelPickerTools(ctx, () => resolveConfig({ weightedRouting: false }))
   try {
     const { results } = await ctx.tools.execute({
       signal: new AbortController().signal,

@@ -62,6 +62,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 /** Serialized config shape the host namespace resolves (mirrors src/config.ts — live fields only). */
 type Section = {
+  syncHostModels?: boolean
+  blacklist?: string[]
+  weightedRouting?: boolean
   autoEscalate?: boolean
   autoReroute?: boolean
   autoEscalationTiers?: number
@@ -81,7 +84,7 @@ const CATALOG_RPC_PATH = '/subagent-router-rpc'
 type Catalog = {
   status: 'loading' | 'ready' | 'error'
   /** Provider groups (id → name + models). */
-  groups: Array<{ id: string; name: string; models: Array<{ id: string; name: string }> }>
+  groups: Array<{ id: string; name: string; models: Array<{ id: string; name: string; efforts?: string[] }> }>
 }
 
 /** Fetch the live provider/model directory from the host RPC route. */
@@ -154,7 +157,7 @@ type Field =
   | (FieldCommon & { control: 'switch'; bool: (s: Section) => boolean; apply: (s: Section, v: unknown) => Section })
   | (FieldCommon & { control: 'text'; numeric: boolean; text: (s: Section) => string; parse: (t: string) => Result; apply: (s: Section, v: unknown) => Section })
   | (FieldCommon & { control: 'dropdown'; options: readonly Opt[]; value: (s: Section) => string; apply: (s: Section, v: unknown) => Section })
-  | (FieldCommon & { control: 'multiselect'; source: 'provider' | 'model'; value: (s: Section) => string[]; apply: (s: Section, v: unknown) => Section })
+  | (FieldCommon & { control: 'multiselect'; source: 'provider' | 'model' | 'blacklist'; value: (s: Section) => string[]; apply: (s: Section, v: unknown) => Section })
 
 const TIERS: ReadonlyArray<{ key: TierKey; label: string }> = [
   { key: 'trivial', label: '琐碎' },
@@ -171,9 +174,9 @@ const TIER_MODE_OPTIONS: readonly Opt[] = [
   { value: 'fixed', label: '固定（手动选候选模型）' },
 ]
 
-function switchField(id: 'autoEscalate' | 'autoReroute', label: string, hint: string, fallback: boolean): Field {
+function switchField(id: 'syncHostModels' | 'weightedRouting' | 'autoEscalate' | 'autoReroute', label: string, hint: string, fallback: boolean): Field {
   return {
-    id, group: 'recovery', label, hint, path: [id],
+    id, group: id === 'weightedRouting' || id === 'syncHostModels' ? 'scope' : 'recovery', label, hint, path: [id],
     control: 'switch',
     bool: s => (s[id] ?? fallback) === true,
     apply: (s, v) => { const next: Section = { ...s }; if (v === undefined) delete next[id]; else next[id] = v === true; return next },
@@ -266,6 +269,11 @@ function tierPicksField(key: TierKey, label: string): Field {
 }
 
 const FIELDS: readonly Field[] = [
+  switchField('syncHostModels', '自动同步全机模型授权', '接管宿主子代理名单，授权所有未屏蔽的已注册模型（可能收费）；新会话生效。关闭后保留最后名单。', false),
+  { id: 'blacklist', group: 'scope', label: '路由黑名单', hint: '按提供方、模型或强度禁用；强度限制仅适用于本插件。',
+    path: ['blacklist'], control: 'multiselect', source: 'blacklist', value: s => s.blacklist ?? [],
+    apply: (s, v) => ({ ...s, blacklist: (v as string[] | undefined) ?? [] }) },
+  switchField('weightedRouting', '持久化权重路由', '按任务难度选择已评分的模型和强度；关闭后恢复原策略，不清除记录。', true),
   switchField('autoEscalate', '失败时升级', '前台运行失败后沿下一档自动重试一次。', true),
   switchField('autoReroute', '终态失败换路', '配额/鉴权失败时切换到健康提供方。', true),
   numberField('autoEscalationTiers', 'recovery', '升级档数上限', '同一提供方最多升级几步（0 表示不升级）。默认 1。', 0),
@@ -561,7 +569,8 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
       }
     }
     pushTop('autoEscalate'); pushTop('autoReroute'); pushTop('autoEscalationTiers')
-    pushTop('autoProviderOrder'); pushTop('recommendTimeoutMs')
+    pushTop('syncHostModels'); pushTop('blacklist')
+    pushTop('weightedRouting'); pushTop('autoProviderOrder'); pushTop('recommendTimeoutMs')
     pushTier('autoTierPolicy'); pushTier('autoTierPicks')
     for (const type of TASK_TYPES) {
       const draft = assignmentEdits[type]
@@ -624,7 +633,11 @@ function SettingsCardBody({ form }: { form: ConfigForm<Section> }): React.ReactE
       return React.createElement(MultiselectRow, {
         key: f.id, id: `sr-${f.id}`, label: f.label, hint: f.hint, disabled, overridden: isOverridden(f),
         value: Object.hasOwn(listEdits, f.id) ? listEdits[f.id]! : f.value(computeNext()),
-        options: f.source === 'provider' ? providerOptions : modelOptions,
+        options: f.source === 'blacklist' ? catalog.groups.flatMap(g => {
+          const option = (...parts: string[]) => ({ value: JSON.stringify(parts), label: parts.join(' / ') })
+          return [option(g.id), ...g.models.flatMap(m => [option(g.id, m.id),
+            ...(m.efforts ?? []).map(effort => option(g.id, m.id, effort))])]
+        }) : f.source === 'provider' ? providerOptions : modelOptions,
         onChange: (v: string[]) => onList(f.id, v),
       })
     }

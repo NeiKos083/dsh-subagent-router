@@ -53,6 +53,10 @@ const optionalAssignments = z.array(z.object({
  * `resolveConfig` 经 `live()` 每次读当前快照，即活源语义（取代旧 setSource 重绑定）。
  */
 export const Config = z.object({
+  /** Use persistent per-effort weights for automatic routing. */
+  syncHostModels: z.boolean().default(false).volatile(),
+  blacklist: z.array(z.string()).default([]).volatile(),
+  weightedRouting: z.boolean().default(true).volatile(),
   /** After a failed foreground run, retry once on the next auto tier (default true). */
   autoEscalate: z.boolean().default(true).volatile(),
   /** Reroute to a healthy provider route when the auto-chosen route fails terminally (quota/auth) (default true). */

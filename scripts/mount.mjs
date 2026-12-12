@@ -17,6 +17,14 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const home = mkdtempSync(join(tmpdir(), 'router-mount-'))
+process.env.DSH_HOME = home
+process.on('exit', () => rmSync(home, { recursive: true, force: true }))
+
 const registrations = { tools: [], routes: [] }
 
 const ctx = new Context()

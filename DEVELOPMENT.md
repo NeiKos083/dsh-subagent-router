@@ -38,6 +38,8 @@ Backlog ──Sprint 计划──▶ 设计决策 ──▶ 实现 ──▶ DoD
 
 ## 任务路由验收
 
+默认 weightedRouting 开启。用临时 DSH_HOME 验证初次扫描、同 ID 换显示版本、新档位、推荐与真实 activation 的 reasoningEffort 一致、无合格项不启动、前后台超支复查与审计去重。旧策略验收显式关闭开关。不要使用真实插件数据做测试。
+
 变更 `taskAssignments` 时，使用同一会话授权和任务分别调用 `subagent_recommend` 和 `subagent_model(model: "auto")`。对比首选 provider、model 和 effort，并在测试中记录分类器调用次数。覆盖首选未授权、不健康、强度未广告和模型动态调节四种情况。目录查询只使用现有能力记录。 成本路由另测四字概括在「轻量可用」与「唯一授权强模型」两种目录中的实发 `agentOptions.reasoningEffort`、原样保留的 `maxTokens`，以及不可逆任务与显式策略的对照。普通自动任务含高返工成本最多 `high`，只在明确极难且有具体难点时放行广告的 `max`。覆盖缺 `high`、只有超限档、手动 `xhigh/max` 和重试换模型；同时核对推荐值、激活参数和成功重试的审计值。
 
 ## 3. 实现

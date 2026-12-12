@@ -9,10 +9,10 @@
  * plugin's own logic — the `SubagentActivationSpec` it assembles, the
  * authorization filter, the auto tiering, and the failure recovery.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -231,6 +231,8 @@ async function setup(config: ModelPickerConfig = {}, options: {
    * Present = model the real host: the `subagentModelSelection` service exists
    * (so authorization is enforced) and the projection holds this value.
    */
+  efforts?: string[]
+  outputTokens?: number
   policy?: Array<{ provider: string; model: string }> | null
 } = {}) {
   const ctx = new Context()
@@ -249,7 +251,14 @@ async function setup(config: ModelPickerConfig = {}, options: {
     // No policy owner: authorization is not enforced, every route is open.
   }
   if (options.withLlm !== false) {
-    ctx.provide('llm', fakeLlm(options.routes ?? DEFAULT_ROUTES))
+    const llm = fakeLlm(options.routes ?? DEFAULT_ROUTES)
+    if (options.efforts) Object.assign(llm, { resolveModelInfo: async () => ({ reasoning: {
+      efforts: options.efforts!.map(id => ({ id, name: id })),
+    } }) })
+    ctx.provide('llm', llm)
+    if (options.outputTokens) ctx.provide('sessions', { get: () => ({ ownEvents: () => [
+      { type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: options.outputTokens } } },
+    ] }) } as never)
   }
   const provider = new ScriptedProvider(options.providerName ?? 'spawn')
   const providers = new Map<string, ScriptedProvider>([[provider.name, provider]])
@@ -293,8 +302,92 @@ function propsOf(ctx: Context, name: string): Record<string, unknown> {
   return (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
 }
 
+// Every real plugin mount must be isolated, including tests without their own cache fixture.
+let isolatedHome: string
+beforeEach(() => {
+  isolatedHome = mkdtempSync(join(tmpdir(), 'router-tools-'))
+  vi.stubEnv('DSH_HOME', isolatedHome)
+})
 afterEach(() => {
+  vi.unstubAllEnvs()
+  rmSync(isolatedHome, { recursive: true, force: true })
   callCounter = 0
+})
+
+describe('persistent weighted tools', () => {
+  const agent = fakeAgentWithSession({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+  const file = () => join(isolatedHome, 'plugin-data', 'dsh-subagent-router', 'weights.json')
+  const load = () => JSON.parse(readFileSync(file(), 'utf8'))
+  const request = { model: 'auto', description: 'core', prompt: '离线求解小鸟编程题的核心推导', max_tokens: 500 }
+  const options = { routes: DEFAULT_ROUTES.map(route => ({ ...route, models: route.models.map(m => ({ ...m, name: m.id })) })),
+    efforts: ['low', 'high'], outputTokens: 150, policy: [
+    { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+    { provider: 'pi-ai-cn', model: 'pi-3-mini' },
+  ] }
+  const plan = { tier: 'complex', estimate: 100, initial: options.policy.flatMap((route, i) => [
+    { ...route, effort: 'low', weight: 25 }, { ...route, effort: 'high', weight: i ? 85 : 55 },
+  ]) }
+  it.each([false, true])('seeds on recommendation, dispatches exact effort and audits measured usage (background=%s)', async background => {
+    const { ctx, provider } = await setup({}, options)
+    await vi.waitFor(() => expect(existsSync(file())).toBe(true))
+    expect(Object.values(load().entries)).toHaveLength(4)
+    const catalog = async (review?: string) => JSON.parse(text(await callTool(ctx, 'subagent_models', { review }, agent)))
+    expect((await catalog()).weights.map(row => row.weight)).toEqual([-1, -1, -1, -1])
+    const decision = JSON.stringify(plan)
+    const rec = JSON.parse(text(await callTool(ctx, 'subagent_recommend', { task: request.prompt, decision }, agent)))
+    expect(rec.recommended).toMatchObject({ ...options.policy[1], effort: 'high' })
+    const result = await callTool(ctx, 'subagent_model', { ...request, decision, run_in_background: background }, agent)
+    expect(text(result)).toContain('weight=85')
+    expect(provider.activations[0].agentOptions).toMatchObject({ ...options.policy[1], reasoningEffort: 'high', maxTokens: 500 })
+    const { reviews } = await catalog()
+    expect(reviews).toEqual([{ run: expect.any(String), actual: 150, estimate: 100 }])
+    const review = { run: reviews[0].run, behavior: 'invalid-proof', detail: 'Proof fails for input 3', reviewed: true, attribution: 'child' }
+    expect((await catalog(JSON.stringify({ ...review, attribution: 'task' }))).applied).toBe(false)
+    expect((await catalog(JSON.stringify(review))).applied).toBe(true)
+    expect(load().audit).toMatchObject([{ before: 85, after: 80, evidence: { actual: 150 } }])
+    expect((await catalog(JSON.stringify(review))).applied).toBe(false)
+  })
+  it('abstains before rating and below the proof floor; malformed decision uses legacy', async () => {
+    const { ctx, provider } = await setup({}, options)
+    for (const decision of [undefined, JSON.stringify({ ...plan, initial: plan.initial.map(row => ({ ...row, weight: 50 })) })]) {
+      expect(text(await callTool(ctx, 'subagent_model', { ...request, decision }, agent))).toContain('Not delegated')
+    }
+    expect(provider.activations).toHaveLength(0)
+    await callTool(ctx, 'subagent_model', { ...request, decision: '{' }, agent)
+    expect(provider.activations).toHaveLength(1)
+  })
+  it('keeps old ratings, skips unchanged slots and discovers alias upgrades and new efforts on mount', async () => {
+    const fixture = (name: string, efforts: string[]) => setup({}, { efforts, routes: [
+      { id: 'local', name: 'Local', models: [{ id: 'flash', name }] },
+    ] })
+    const first = await fixture('DeepSeek-V4-Flash', ['high'])
+    const rows = async (ctx: Context) => JSON.parse(text(await callTool(ctx, 'subagent_models', {}, agent))).weights
+    const [slot] = await rows(first.ctx)
+    expect(slot).toMatchObject({ version: 'DeepSeek-V4-Flash', weight: -1 })
+    await callTool(first.ctx, 'subagent_model', { ...request, decision: JSON.stringify({ ...plan, initial: [{ ...slot, weight: 85 }] }) }, agent)
+    expect(first.provider.activations[0].agentOptions).toMatchObject({ model: 'flash', reasoningEffort: 'high' })
+    const original = readFileSync(file(), 'utf8')
+    expect(await rows((await fixture(slot.version, ['high'])).ctx)).toMatchObject([{ weight: 85 }])
+    expect(readFileSync(file(), 'utf8')).toBe(original)
+    expect(await rows((await fixture(slot.version, ['high', 'low'])).ctx)).toMatchObject([{ weight: 85 }, { weight: -1 }])
+    expect(await rows((await fixture('DeepSeek-V4.1-Flash', ['high'])).ctx)).toMatchObject([{ weight: -1 }])
+    expect(Object.keys(load().entries)).toHaveLength(3)
+  })
+  it('filters provider, model and effort rules before dispatch and blocks explicit overrides', async () => {
+    const blacklist = [JSON.stringify(['pi-ai-cn']), JSON.stringify(['deepseek-official', 'deepseek-v4-flash', 'high'])]
+    const { ctx, provider } = await setup({ blacklist }, options)
+    const catalog = JSON.parse(text(await callTool(ctx, 'subagent_models', {}, agent)))
+    expect(catalog.weights).toEqual([{ ...options.policy[0], effort: 'low', weight: -1 }])
+    const result = await callTool(ctx, 'subagent_model', { ...request, ...options.policy[1] }, agent)
+    expect(result.isError).toBe(true)
+    expect(provider.activations).toHaveLength(0)
+  })
+  it('disabled ignores decision and never creates a registry', async () => {
+    const { ctx, provider } = await setup({ weightedRouting: false }, options)
+    await callTool(ctx, 'subagent_model', { ...request, decision: JSON.stringify(plan) }, agent)
+    expect(provider.activations).toHaveLength(1)
+    expect(existsSync(file())).toBe(false)
+  })
 })
 
 describe('agent/request-error hook', () => {
@@ -544,7 +637,7 @@ describe('dsh-subagent-router delegation tool', () => {
   it('registers `subagent_model` exposing description/prompt/provider/model/max_tokens/run_in_background', async () => {
     const { ctx } = await setup()
     expect(Object.keys(propsOf(ctx, 'subagent_model')).sort())
-      .toEqual(['description', 'max_tokens', 'model', 'prompt', 'provider', 'run_in_background'])
+      .toEqual(['decision', 'description', 'max_tokens', 'model', 'prompt', 'provider', 'run_in_background'])
   })
 
   it('registers the `subagent_models` catalog tool by default', async () => {
@@ -555,7 +648,7 @@ describe('dsh-subagent-router delegation tool', () => {
   it('registers the `subagent_recommend` tool with task/provider/n parameters', async () => {
     const { ctx } = await setup()
     expect(ctx.tools.schemas().some(candidate => candidate.name === 'subagent_recommend')).toBe(true)
-    expect(Object.keys(propsOf(ctx, 'subagent_recommend')).sort()).toEqual(['n', 'provider', 'task'])
+    expect(Object.keys(propsOf(ctx, 'subagent_recommend')).sort()).toEqual(['decision', 'n', 'provider', 'task'])
   })
 
   it('inherits the parent route when provider/model are omitted', async () => {
@@ -921,7 +1014,7 @@ describe('shared task selection', () => {
     try {
       const strong = { provider: 'main', model: 'fixture-orbit-pro' }
       const lightweight = { provider: 'cheap', model: 'fixture-reed-lite' }
-      const { ctx, provider } = await setup({}, {
+      const { ctx, provider } = await setup({ weightedRouting: false }, {
         routes: [route('main', [strong.model]), route('cheap', ['blocked-flash', lightweight.model])],
         policy: allowLight ? [strong, lightweight] : [strong],
       })
@@ -971,7 +1064,7 @@ describe('shared task selection', () => {
     vi.stubEnv('DSH_HOME', home)
     try {
       const models = Array.from({ length: 25 }, (_, i) => 'opaque-' + i)
-      const { ctx, provider } = await setup({ taskAssignments: { coding: [
+      const { ctx, provider } = await setup({ weightedRouting: false, taskAssignments: { coding: [
         { model: 'opaque-1' }, { model: 'opaque-2', effort: 'invented' },
         { model: 'opaque-24', effort: 'quiet' }, { model: 'opaque-0' },
       ] } }, { routes: [route('catalog', models)], policy: models.filter(m => m !== 'opaque-1').map(model => ({ provider: 'catalog', model })) })
@@ -1070,7 +1163,7 @@ describe('dsh-subagent-router auto selection (model "auto")', () => {
         ? { reasoning: { efforts: [{ id: 'careful', name: 'Careful' }] } }
         : {})
       for (const background of [false, true]) {
-        const { ctx, provider } = await setup({}, { routes: AUTO_ROUTES })
+        const { ctx, provider } = await setup({ weightedRouting: false }, { routes: AUTO_ROUTES })
         Object.assign(ctx.get('llm')!, { resolveModelInfo: resolve })
         const before = resolve.mock.calls.length
         const catalog = await callTool(ctx, 'subagent_models', {})
@@ -1524,7 +1617,7 @@ describe('dsh-subagent-router health-aware auto routing', () => {
     const home = mkdtempSync(join(tmpdir(), 'escalation-effort-'))
     vi.stubEnv('DSH_HOME', home)
     try {
-      const { ctx, provider } = await setup({ autoEscalationTiers: 2 }, { routes: MULTI_ROUTES })
+      const { ctx, provider } = await setup({ weightedRouting: false, autoEscalationTiers: 2 }, { routes: MULTI_ROUTES })
       Object.assign(ctx.get('llm')!, { resolveModelInfo: async (_provider: string, model: string) => ({ reasoning: {
         efforts: (model.endsWith('-pro') ? ['off', 'medium', 'xhigh', 'max'] : ['off', 'low', 'medium', 'high', 'max']).map(id => ({ id, name: id })),
       } }) })

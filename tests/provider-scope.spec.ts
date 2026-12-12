@@ -36,7 +36,7 @@ async function dispatch(policy: typeof allowed | null, preference: string[], pro
   } } as never)
   ctx.provide('llm', { listProviders: () => providers.map(id => ({ id, name: id })), listModels: async (id: string) => advertised(id),
     resolveModelInfo: async (provider: string, id: string) => ({ provider, id, name: id }), resolveCallConfig: async (config: unknown) => config } as never)
-  const dispose = registerModelPickerTools(ctx, () => resolveConfig({ autoProviderOrder: preference }))
+  const dispose = registerModelPickerTools(ctx, () => resolveConfig({ weightedRouting: false, autoProviderOrder: preference }))
   try {
     const { results } = await ctx.tools.execute({ signal: new AbortController().signal,
       agent: { options: parent, session: { requestHeader: () => undefined } } as never,

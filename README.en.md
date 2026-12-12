@@ -22,7 +22,13 @@ Model-routed subagent delegation for [DeepSeek Harness](https://github.com/deeps
 - The child is created through `ctx.subagents.startActivation()` with `agentOptions = { provider, model, maxTokens }`. `resolveChildAgentOptions` in the harness merges per-child overrides over the parent's route, so an omitted field inherits. Background delegations use `delivery: 'parent'` (the activation's `name` is returned for `send_message` continuation); foreground delegations use `delivery: 'caller'` (await `result` and map `stopReason`).
 - **Session authorization**: the host's `subagentModelSelection` service records the routes a Session may delegate to as the `subagentModelSelectionPolicy` projection. The plugin reads that projection and filters every candidate (explicit route, `model: "auto"`, escalation ladder, failure reroute, catalog tool, recommender and its cache keys) by the full `(provider, model)` pair; **with no recorded policy only the caller's own route is allowed**. The final route is preflighted through `llm.resolveCallConfig` before dispatch.
 
-### Auto selection (`model: "auto"`)
+### Weighted auto (default)
+
+Set `weightedRouting: false` for legacy behavior without erasing data. Explicit assignments and tier overrides take precedence. Startup and adapter updates add missing slots at -1 (unrated), retaining retired routes. The parent inspects subagent_models.weights and sends decision as JSON text to recommend and auto, e.g. `{"tier":"complex","estimate":3000,"initial":[{"provider":"p","model":"m","effort":"high","weight":80}]}`. Copy version when present. Use public positioning/reputation as priors, never claim live ability. Only -1 slots are seeded. Trivial/light/standard target 25/45/65; complex requires 75+ and prefers highest. Near ties (5 points) favor cost then lower effort. With pending ratings or no suitable positive scores keep work local. Invalid decisions fall back to legacy.
+
+After settlement check subagent_models.reviews. Only verified child-caused waste above estimated output tokens merits a review JSON string on that tool. Measured overrun ×10 rounded up costs 1–20 points once per session and slot. No usage, no penalty. See [examples](README.md). Back up `$DSH_HOME/plugin-data/dsh-subagent-router/weights.json` (default home ~/.dsh) with writers stopped. Schema 1 entries use NUL-separated provider/model/effort/optional display version, plus a top-level audit. Edit weight only (-1 or integer 0–100); notes and stats survive. No automatic migration. Malformed JSON is preserved before rebuilding; unknown schemas are left alone.
+
+### Legacy auto selection (model: auto)
 
 Delegating model choice to a deterministic, auditable policy — no extra LLM calls:
 

@@ -2,27 +2,20 @@
  * dsh-subagent-router — model-facing tools.
  *
  * `subagent_model`: delegation with per-call provider / model / max_tokens.
- * Passing `model: "auto"` delegates model choice to the built-in auto policy:
- * it anchors to the calling agent's own model by default, upgrades to a
- * stronger catalog model only when the task is heavy and the parent model is
- * not a strong one, and records the decision with its reason on the result.
- * Foreground calls retry once on the next tier up after a failed run
- * (`autoEscalate`), never downgrading.
- * `subagent_models`: read-only catalog of live LLM provider routes and their
- * model listings (advisory; catalog membership never gates requests — it only
- * informs the delegating model).
+ * Auto uses the shared weighted selector unless a manual policy or legacy fallback applies.
+ * subagent_models exposes the authorized catalog and accepts optional parent reviews.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { SubagentActivation, SubagentResult, SubagentRun } from '@deepseek-ai/dsh-subagent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { SubagentActivation, SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { ResolvedModelPickerConfig } from './index.ts'
-import type { AutoTierPolicyMode } from './index.ts'
+import { WeightRouter, identity, decisionParam, reviewParam, type Weighted } from './weight-router.ts'
+import type { Slot } from './weight-store.ts'
 import { fixedConfig } from './config.ts'
-import { allowedSummary, filterAllowedModels, isProviderAllowed, isRouteAllowed, notAllowedMessage, routeScope } from './authorization.ts'
+import { blocked, allowedSummary, filterAllowedModels, isProviderAllowed, isRouteAllowed, notAllowedMessage, routeScope } from './authorization.ts'
 import type { ModelRoute, RouteScope } from './authorization.ts'
 import { classifyFailure, failureLabel, sanitizeFailureDetail, extractFailureEvidence, extractFailureEvidenceFromResult } from './failure.ts'
 import type { FailureClass } from './failure.ts'
@@ -33,7 +26,7 @@ import { taskProfile, taskTier, type TaskType, type AssignmentCandidate } from '
 import { taskTags, rankInferredRoutes } from './task-tags.ts'
 import { orderedProviders, tierOf } from './selection.ts'
 import type { RecommendationCore } from './recommend.ts'
-import { CapabilityStore, catalogFingerprint } from './store.ts'
+import type { CapabilityStore } from './store.ts'
 import { resolveCapability, effortForTier, effortTag } from './capability.ts'
 
 /** Render text blocks from the canonical JSON block array without trusting arbitrary values. */
@@ -440,6 +433,7 @@ function taskSelector(
         if (candidate.effort !== undefined && !record?.efforts.includes(candidate.effort)) continue
         const tier = profile.costTier ?? taskTier(taskType)
         const effort = candidate.effort ?? effortForTier(record, tier, profile.allowMax)
+        if (blocked(scope.blacklist, id, candidate.model, effort ?? record?.defaultEffort)) continue
         picks.push({ provider: id, model: candidate.model, taskType, tier, source,
           reason: `${source} route for ${taskType}: ${id}/${candidate.model}`, ...(effort === undefined ? {} : { effort }) })
         if (picks.length === limit) return picks
@@ -1083,6 +1077,7 @@ async function runForegroundWithRecovery(
 export function registerModelPickerTools(
   ctx: Context,
   getConfig: () => ResolvedModelPickerConfig,
+  weights = new WeightRouter(ctx, getConfig),
 ): () => void {
   // Registration-time knobs are fixed module constants (`fixedConfig` in
   // config.ts): tool names, background semantics (continuable by default,
@@ -1103,7 +1098,7 @@ export function registerModelPickerTools(
   // would require listing every provider's full catalog on every call, which
   // defeats the token-saving goal — topology changes are already covered by
   // the adapters-updated clear, and record staleness by the TTL.
-  const capabilityStore = new CapabilityStore()
+  const capabilityStore = weights.capabilities
   const disposers: Array<() => void> = []
 
   // The selection scope is derived from the live catalog; invalidate it whenever
@@ -1115,6 +1110,7 @@ export function registerModelPickerTools(
     // all and persist the cleared state.
     capabilityStore.clear()
     capabilityStore.flush()
+    weights.refresh()
   }))
   // Persist any lazily-resolved capability records when the fiber is torn down.
   disposers.push(() => capabilityStore.flush())
@@ -1135,20 +1131,9 @@ export function registerModelPickerTools(
 
   disposers.push(ctx.tools.register(defineTool({
     name: fixedConfig.toolName,
-    description: 'Delegate a self-contained task to a subagent (a separate agent that works in its own '
-      + 'context) and choose the LLM route the child runs on. Unlike the plain subagent tool, the child '
-      + 'does not have to inherit this agent\'s model: pass `provider` (an LLM provider route) and `model` '
-      + '(a model id that provider accepts) to run the child on any registered model; omitted fields '
-      + 'inherit this agent\'s route. Pass `model: "auto"` to delegate model choice to the built-in auto '
-      + 'policy: it defaults to this agent\'s own model when one is named (anchored), upgrades to the '
-      + 'strongest catalog model only when the task is heavy and the parent model is not a strong one, '
-      + 'records the decision with its reason on the result, and retries once on the next tier after a '
-      + 'failed foreground run. The policy is health-aware: routes that recently failed with quota/auth '
-      + 'are treated as unhealthy — the anchor is dropped and the child reroutes to a healthy provider '
-      + 'instead of repeatedly failing on the broken route. Failure details are classified and sanitized '
-      + 'into the result (e.g. "provider rate-limited", "provider quota exhausted"). Query `' + fixedConfig.modelsToolName + '` for the live provider '
-      + 'routes and their model catalogs before choosing. The child returns its result, not its '
-      + 'intermediate steps. Give it a complete, standalone prompt: it does not see this conversation.'
+    description: 'Delegate a standalone prompt. The child cannot see this conversation. Omitted route fields inherit the parent; explicit provider/model pins the route. '
+      + 'Use model auto for selection. With weights enabled, inspect subagent_models first and supply decision. Keep work local on not-delegated. '
+      + 'Operator assignments take priority. Legacy routing uses task signals, health and fallback retries. Check auto for the actual model and effort.'
       + (backgroundEnabled
         ? continuable
           ? ' This tool runs in the background by default and returns as soon as the subagent is cataloged, '
@@ -1159,6 +1144,7 @@ export function registerModelPickerTools(
           : ' This call waits for the result by default. Set `run_in_background: true` to return a job id; collect with `job_output` and stop with `job_kill`.'
         : ' This call waits for the subagent and returns its result.'),
     parameters: {
+      decision: decisionParam,
       description: {
         type: 'string',
         required: true,
@@ -1175,7 +1161,7 @@ export function registerModelPickerTools(
       },
       model: {
         type: 'string',
-        description: 'Model id the child runs on (e.g. deepseek-v4-flash), or `"auto"` to let the built-in auto policy choose (requires the llm service): it checks task assignments and inferred specialist routes; otherwise it defaults to this agent\'s own model, upgrading to a stronger catalog model only for heavy tasks on a weak parent model, and records its reason on the result. Defaults to this agent\'s model. Must be a model the chosen provider accepts; query ' + fixedConfig.modelsToolName + ' for the provider\'s catalog.',
+        description: 'Exact model id, or auto to select a healthy authorized model and reasoning effort. Omit to inherit.',
       },
       max_tokens: {
         type: 'integer',
@@ -1229,6 +1215,7 @@ export function registerModelPickerTools(
     async execute(args: {
       description: string
       prompt: string
+      decision?: string
       provider?: string
       model?: string
       max_tokens?: number
@@ -1250,16 +1237,24 @@ export function registerModelPickerTools(
       const parentRoute = parentProvider !== undefined && parentModel !== undefined
         ? { provider: parentProvider, model: parentModel }
         : undefined
-      const scope = routeScope(ctx, parent.session, parentRoute)
+      const scope = { ...routeScope(ctx, parent.session, parentRoute), blacklist: getConfig().blacklist }
 
       // ---- per-call model route ----
       const agentOptions: { provider?: string; model?: string; maxTokens?: number } = {}
+      let weighted: Weighted | undefined
       let autoSelection: AutoSelection | undefined
       if (args.model === 'auto') {
         if (!enableAuto) {
           throw new Error(`${fixedConfig.toolName}: model "auto" is disabled on this instance (enableAuto: false)`)
         }
-        autoSelection = await resolveAutoSelection(
+        weighted = await weights.choose(args.prompt, classifyTier(args.description, args.prompt), args.decision, scope, args.provider, health, exec.signal, parent?.session)
+        if (weighted && !weighted.picks.length) {
+          return { kind: 'foreground', runId: 'not-delegated', output: [{ type: 'text', text: weighted.note! }] }
+        }
+        autoSelection = weighted ? {
+          decision: weighted.picks[0]!, allowMax: false, escalationPath: [],
+          selectTask: async () => [],
+        } : await resolveAutoSelection(
           ctx,
           args,
           parent.options?.provider,
@@ -1343,7 +1338,7 @@ export function registerModelPickerTools(
           if (options.reasoningEffort === undefined) delete merged.reasoningEffort
           return merged
         }
-        if (autoSelection.decision.taskType && autoSelection.decision.provider === prov && autoSelection.decision.model === mdl) {
+        if ((weighted || autoSelection.decision.taskType) && autoSelection.decision.provider === prov && autoSelection.decision.model === mdl) {
           if (autoSelection.decision.effort !== undefined) merged.reasoningEffort = ReasoningEffortId(autoSelection.decision.effort)
           return merged
         }
@@ -1370,7 +1365,13 @@ export function registerModelPickerTools(
         const sameRoute = model === inherited?.model
           && (dispatched.provider ?? inherited?.provider) === inherited?.provider
         const effort = dispatched.reasoningEffort ?? (sameRoute ? inherited?.reasoningEffort : undefined)
-        return ctx.subagents.startActivation({
+        const provider = String(dispatched.provider ?? inherited?.provider ?? '')
+        const deny = getConfig().blacklist
+        if (deny.length && (!provider || !model || blocked(deny, provider, String(model),
+          String(effort ?? capabilityStore.get(provider, String(model))?.defaultEffort ?? 'default')))) {
+          throw new Error('Route or effort denied by router blacklist')
+        }
+        const started = await ctx.subagents.startActivation({
           ...request,
           provider: fixedConfig.subagentProvider,
           label: `${args.description}（${model ?? '默认模型'} · ${effort ?? '默认'}）`,
@@ -1378,6 +1379,10 @@ export function registerModelPickerTools(
           signal: exec.signal,
           delivery,
         })
+        if (weighted?.estimate && weighted.slot) {
+          weights.track(parent.session, started, weighted.slot, weighted.estimate)
+        }
+        return started
       }
 
       // Re-check the resolved route right before the child exists, then confirm
@@ -1421,7 +1426,8 @@ export function registerModelPickerTools(
       // ---- foreground run with auto failure recovery ----
       const attempt = await runForegroundWithRecovery(
         ctx,
-        liveConfig,
+        // Never retry a weighted task on an unscored provider via the legacy fallback.
+        weighted ? { ...liveConfig, autoReroute: false } : liveConfig,
         (options, tier) => activation(options, 'caller', tier).then(foregroundChild),
         autoSelection,
         request.agentOptions,
@@ -1447,12 +1453,14 @@ export function registerModelPickerTools(
   if (fixedConfig.enableModelList) {
     disposers.push(ctx.tools.register(defineTool({
       name: fixedConfig.modelsToolName,
-      description: 'List the live LLM provider routes registered on this harness and, for each, the model '
+      description: 'Inspect authorized weights (-1 needs parent rating) and over-budget reviews; optional review writes an audited penalty. '
+        + 'List the live LLM provider routes registered on this harness and, for each, the model '
         + 'catalog its adapter advertises, annotated with derived metadata (cost/speed/strength/specialty, '
         + 'and contextWindow when the model id is known). Advisory: catalog membership never gates requests '
         + '— a provider may still accept model ids outside its listing — but this is the authoritative way '
         + 'to see what `' + fixedConfig.toolName + '` can target. Pass `provider` to narrow to one route.',
       parameters: {
+        review: reviewParam,
         provider: {
           type: 'string',
           description: 'Only list this provider route; omit to list every registered route.',
@@ -1463,7 +1471,7 @@ export function registerModelPickerTools(
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
       isConcurrencySafe: () => true,
-      async execute(args: { provider?: string }, exec): Promise<JsonValue> {
+      async execute(args: { provider?: string; review?: string }, exec): Promise<JsonValue> {
         const llm = ctx.get('llm')
         if (llm === undefined) {
           return { providers: [], note: 'llm service unavailable on this harness' }
@@ -1485,21 +1493,35 @@ export function registerModelPickerTools(
         const parentRoute = parentProvider !== undefined && parentModel !== undefined
           ? { provider: parentProvider, model: parentModel }
           : undefined
-        const scope = routeScope(ctx, exec.agent?.session, parentRoute)
+        const scope = { ...routeScope(ctx, exec.agent?.session, parentRoute), blacklist: getConfig().blacklist }
+        const enabled = getConfig().weightedRouting
+        const feedback = enabled ? await weights.feedback(exec.agent?.session, args.review) : {}
+        if (enabled) await weights.ready()
+        const slots: Slot[] = []
         const routes = llm.listProviders()
         const assignments = getConfig().taskAssignments
         const wanted = args.provider
         const providers: ProviderCatalogEntry[] = []
         for (const route of routes) {
           if (wanted !== undefined && route.id !== wanted) continue
-          if (scope.enforced && !isProviderAllowed(scope, route.id)) continue
+          if (!isProviderAllowed(scope, route.id)) continue
           let models: ProviderCatalogEntry['models'] = []
           let error: string | undefined
           try {
             const listed = await llm.listModels(route.id)
-            const allowed = scope.enforced ? filterAllowedModels(scope, route.id, listed) : listed
+            const allowed = filterAllowedModels(scope, route.id, listed)
+            if (enabled && health.isHealthy(route.id)) {
+              for (const model of allowed) await resolveCapability(llm, capabilityStore, route.id, model.id, Date.now, exec.signal)
+            }
             models = allowed.map(model => {
               const record = capabilityStore.get(route.id, model.id)
+              if (enabled && record && health.isHealthy(route.id)) {
+                const slot = identity(route.id, model.id, model.name)
+                if (record.dynamicEffort) slots.push(slot)
+                else for (const effort of record.efforts) {
+                  if (!blocked(scope.blacklist, route.id, model.id, effort)) slots.push({ ...slot, effort })
+                }
+              }
               return {
                 id: model.id,
                 name: model.name,
@@ -1540,7 +1562,9 @@ export function registerModelPickerTools(
               : `unknown provider "${wanted}" — registered provider routes: ${known || '(none)'}`,
           }
         }
-        return { providers, ...note !== undefined ? { note } : {} }
+        const ratings = enabled ? await weights.catalog(slots) : undefined
+        return { providers, ...note !== undefined ? { note } : {}, ...feedback,
+          ...(ratings && { weights: ratings.map(row => ({ ...row })) }) }
       },
     })))
   }
@@ -1548,15 +1572,10 @@ export function registerModelPickerTools(
   // recommend tool (ROADMAP 2a): task → ranked provider/model suggestion.
   disposers.push(ctx.tools.register(defineTool({
     name: fixedConfig.recommendToolName,
-    description: 'Recommend the most suitable LLM provider/model routes for a task. Tries ordered task assignments, then inferred specialists for unassigned tasks. Otherwise prefers a lightweight '
-      + 'classifier (best-effort: a one-shot LLM call choosing from the live catalog) and degrades to a '
-      + 'naming heuristic when the catalog is empty or the classifier times out/fails — it never throws on '
-      + 'a classifier fault. Returns a ranked list (default top 3) with a per-pick reason plus derived '
-      + 'cost/speed/strength/specialty metadata, a `source` field (`assignment`, `inferred`, `llm` or `heuristic`), and an optional '
-      + '`note` explaining any degradation. Pass `provider` to restrict candidates to one route; pass `n` '
-      + `to change the result count. Advisory only: feed the top pick's provider/model into `
-      + `'${fixedConfig.toolName}'.`,
+    description: 'Rank authorized routes without launching a child (default 3). With weights enabled pass decision and reuse it with model auto to preserve effort. '
+      + 'Empty weighted picks mean stay local. Without weights, assignments and inferred specialists precede classifier or heuristic fallback. Metadata is not a live capability measurement.',
     parameters: {
+      decision: decisionParam,
       task: {
         type: 'string',
         required: true,
@@ -1576,7 +1595,7 @@ export function registerModelPickerTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     isConcurrencySafe: () => true,
-    async execute(args: { task: string; provider?: string; n?: number }, exec): Promise<JsonValue> {
+    async execute(args: { task: string; provider?: string; n?: number; decision?: string }, exec): Promise<JsonValue> {
       // Recommendations are meant to be fed straight back into
       // `subagent_model`, and the classifier is a real paid LLM call, so the
       // whole run is confined to the Session's authorized routes.
@@ -1586,7 +1605,7 @@ export function registerModelPickerTools(
       const parentRoute = parentProvider !== undefined && parentModel !== undefined
         ? { provider: parentProvider, model: parentModel }
         : undefined
-      const scope = routeScope(ctx, parent?.session, parentRoute)
+      const scope = { ...routeScope(ctx, parent?.session, parentRoute), blacklist: getConfig().blacklist }
       if (args.provider !== undefined && scope.enforced && !isProviderAllowed(scope, args.provider)) {
         return {
           source: 'heuristic',
@@ -1599,6 +1618,15 @@ export function registerModelPickerTools(
       const select = taskSelector(ctx, config, scope, health, capabilityStore, exec.signal, profile,
         args.provider, profile.costTier ?? classifyTier('', args.task))
       const n = args.n !== undefined && Number.isSafeInteger(args.n) && args.n > 0 ? Math.min(args.n, MAX_RECOMMEND_COUNT) : DEFAULT_RECOMMEND_COUNT
+      const weighted = await weights.choose(args.task, classifyTier('', args.task), args.decision, scope, args.provider, health, exec.signal, parent?.session)
+      if (weighted) {
+        const recommendations = weighted.picks.slice(0, n).map(pick => {
+          const meta = modelMeta(pick.model)
+          return { ...pick, ...meta, tier: tierOf(meta) }
+        })
+        return { source: 'heuristic', recommendations, ...(recommendations.length && { recommended: recommendations[0]! }),
+          ...(weighted.note && { note: weighted.note }) }
+      }
       const selected = await select(n)
       if (selected.length) {
         const recommendations = selected.map(({ source: _source, ...pick }) => {
