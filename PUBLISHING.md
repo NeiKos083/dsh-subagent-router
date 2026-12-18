@@ -1,6 +1,6 @@
 # 发布与版本记录
 
-本项目的公开安装包放在 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases)。v0.8.0 的附件名是 `dsh-subagent-router-0.8.0.tgz`；自动生成的源码压缩包不是插件包。安装见 [中文版](README.md#安装与首次配置) 或 [English](README.en.md#install)。
+本项目的公开安装包放在 [GitHub Releases](https://github.com/NeiKos083/dsh-subagent-router/releases)。v0.8.1 的附件名是 `dsh-subagent-router-0.8.1.tgz`；自动生成的源码压缩包不是插件包。安装见 [中文版](README.md#安装与首次配置) 或 [English](README.en.md#install)。
 
 ## 发布检查
 
@@ -12,6 +12,7 @@
 
 | 版本 | 主要变化 |
 | --- | --- |
+| 0.8.1 | 兼容新版 continuable 声明和旧版准备钩子，修复 PTC 下的路由提示，DSH 版本要求改为 `>=0.2.2-rc.1`。 |
 | 0.8.0 | 持久化分档权重、难度匹配、降权审计、路由黑名单和可选宿主授权同步。 |
 | 0.7.1 | 按任务分配有序候选模型和可选思考强度，成本路由区分短摘要与高返工成本任务。 |
 | 0.6.x | 适配宿主设置与派发接口；按会话授权过滤候选路线。 |

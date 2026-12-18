@@ -1,5 +1,7 @@
 # dsh-subagent-router 开发流程（敏捷迭代版）
 
+宿主兼容：`engines.dsh` 保留下限、不设上限；先检查 `continuable`，缺省才回退到 `prepareContinuable()`。新版 PTC 的根注册表只列出 `run_code`，不能据此判断路由工具是否已注册。
+
 > 原则：**短迭代、增量交付、持续反馈、复盘沉淀**。插件开发不是一次性的瀑布工程，而是一连串小迭代——每个功能就是一个迭代，每个迭代结束都要交付可用的版本、收集反馈、复盘沉淀。
 > 本仓库是 `dsh-subagent-router` 的**独立单库**（2026-09 从 dsh-plugins monorepo 迁出），仓库根即插件目录。
 
